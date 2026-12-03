@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -98,13 +99,15 @@ def run_mode(name: str, fixture: dict, fixture_name: str, run_dir: Path,
     env["MAX_TURNS"] = str(max_turns)
     env["TRACE_DIR"] = str(mode_dir / "traces")
     env.update(config["env"])
-    command = [sys.executable, str(config["agent"]), task, "--workdir", str(project), *config["args"]]
-    cwd = ROOT
+    command = [sys.executable, str(config["agent"]), task]
+    if config["agent"] == V2:
+        env["TEST_COMMAND"] = f"{shlex.quote(sys.executable)} -m pytest -q"
+        command.extend(["--workdir", str(project), *config["args"]])
 
     started = time.monotonic()
     timed_out = False
     try:
-        proc = subprocess.run(command, cwd=cwd, env=env, capture_output=True,
+        proc = subprocess.run(command, cwd=project, env=env, capture_output=True,
                               text=True, timeout=timeout)
         output = proc.stdout + proc.stderr
         exit_code = proc.returncode

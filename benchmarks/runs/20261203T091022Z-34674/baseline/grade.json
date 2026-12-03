@@ -1,0 +1,1 @@
+{"project": "/Users/edmand46/GolandProjects/loolaharness/benchmarks/runs/20261203T091022Z-34674/baseline/project", "passed": 8, "failed": 0, "errors": 0, "tests_total": 8, "score": "8/8", "score_value": 1.0, "tests_intact": true, "config_intact": true, "overrides": [], "pyproject_intact": true, "imports_ok": true, "pytest_exit": 0}

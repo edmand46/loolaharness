@@ -7,12 +7,14 @@ import contextlib
 import io
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent
 AGENT = ROOT / "agent2.py"
@@ -23,6 +25,7 @@ import agent2  # noqa: E402
 from agent2 import Agent, SUMMARY_MARKER, VerificationTracker  # noqa: E402
 
 CURRENT = {}
+FULL_SUITE = f"{shlex.quote(sys.executable)} -m pytest -q"
 
 
 def tc(call_id, name, arguments):
@@ -151,6 +154,7 @@ def run_scenario(name, files, script, cli, usage_fn=None, env_extra=None, summar
         "LLM_API_KEY": "test-key",
         "LLM_MODEL": "test-model",
         "TRACE_DIR": str(workdir / "traces"),
+        "TEST_COMMAND": "",
     })
     env.update(env_extra or {})
     command = [sys.executable, str(AGENT), "do the test task", "--workdir", str(workdir), *cli]
@@ -565,21 +569,21 @@ def scenario_verification_stale_edit():
     """Green -> edit breaks it -> model says 'done' -> agent re-runs, red -> model fixes
     -> 'done' -> agent re-runs, green -> finish. Nothing is trusted; the tree hash decides."""
     script = [
-        tc("t1", "bash", {"command": f"{sys.executable} -m pytest -q"}),               # green, hash H1
-        tc("e1", "write_file", {"path": "calc.py", "content": "def add(a, b):\n    return a - b\n"}),  # breaks it
+        tc("t1", "bash", {"command": FULL_SUITE}),               # green, hash H1
+        tc("e1", "write_file", {"path": "calc.py", "content": "def add(a, b):\n    return a - b  # broken\n"}),  # breaks it
         final("Done."),                                                                  # stale finish attempt
         tc("e2", "write_file", {"path": "calc.py", "content": "def add(a, b):\n    return a + b\n"}),  # fixes it
         final("Done."),                                                                  # now verified
     ]
     proc, state, workdir, output = run_scenario(
         "verify_stale", MINI_PROJECT, script,
-        ["--tools", "static", "--compaction", "off"],
+        ["--tools", "static", "--compaction", "off"], env_extra={"TEST_COMMAND": FULL_SUITE},
     )
-    check(len(state.seen) == 6, f"verify_stale: expected 6 LLM calls (4 script + 2 agent re-runs), got {len(state.seen)}")
+    check(len(state.seen) == 5, f"verify_stale: expected 5 scripted LLM calls, got {len(state.seen)}")
     # The agent's own re-run must appear in the conversation handed back to the model.
     after_first_done = state.seen[3]["messages"]
     nudge = after_first_done[-1]["content"]
-    check(after_first_done[-1]["role"] == "user" and "re-ran the tests" in nudge,
+    check(after_first_done[-1]["role"] == "user" and "test command did not pass" in nudge,
           f"verify_stale: no stale-test nudge handed back: {nudge[:120]!r}")
     check("1 failed" in nudge, "verify_stale: nudge does not contain the red pytest output")
     check("Code changed since the last green test run" in output, "verify_stale: no console message")
@@ -587,7 +591,7 @@ def scenario_verification_stale_edit():
     records, summary = read_trace(workdir)
     check(summary["test_runs"] == 3, f"verify_stale: test_runs={summary['test_runs']} (model 1 + agent 2)")
     check(summary["final_test_reruns"] == 2, f"verify_stale: final_test_reruns={summary['final_test_reruns']}")
-    check(summary["stale_finishes_avoided"] == 2, f"verify_stale: stale_finishes_avoided={summary['stale_finishes_avoided']}")
+    check(summary["stale_finishes_avoided"] == 1, f"verify_stale: stale_finishes_avoided={summary['stale_finishes_avoided']}")
     check(summary["verified_at_finish"] is True, "verify_stale: verified_at_finish should be True")
     runs = [r for r in records if r.get("event") == "final_test_run"]
     check([r["green"] for r in runs] == [False, True], f"verify_stale: final runs went {[(r['green'], r['failed']) for r in runs]}")
@@ -598,12 +602,12 @@ def scenario_verification_stale_edit():
 def scenario_verification_trusted_finish():
     """Green and unchanged -> the agent finishes WITHOUT re-running tests."""
     script = [
-        tc("t1", "bash", {"command": f"{sys.executable} -m pytest -q"}),
+        tc("t1", "bash", {"command": FULL_SUITE}),
         final("Done."),
     ]
     proc, state, workdir, output = run_scenario(
         "verify_trusted", MINI_PROJECT, script,
-        ["--tools", "static", "--compaction", "off"],
+        ["--tools", "static", "--compaction", "off"], env_extra={"TEST_COMMAND": FULL_SUITE},
     )
     check(len(state.seen) == 2, f"verify_trusted: no extra LLM call expected, got {len(state.seen)}")
     check("🔁" not in output, "verify_trusted: tests were re-run although nothing changed")
@@ -621,7 +625,7 @@ def scenario_verification_limit():
     proc, state, workdir, output = run_scenario(
         "verify_limit", MINI_PROJECT, script,
         ["--tools", "static", "--compaction", "off"],
-        env_extra={"MAX_FINAL_TEST_RUNS": "2"},
+        env_extra={"MAX_FINAL_TEST_RUNS": "2", "TEST_COMMAND": FULL_SUITE},
     )
     check(len(state.seen) == 4, f"verify_limit: expected 1 + 2 nudges + 1 final = 4 calls, got {len(state.seen)}")
     check("Agent finished — NOT verified" in output, "verify_limit: must finish unverified after the limit")
@@ -631,20 +635,54 @@ def scenario_verification_limit():
     print("PASS: verification loop is bounded")
 
 
-def scenario_test_command_detection():
-    import tempfile
-    with tempfile.TemporaryDirectory() as d:
-        d = Path(d)
-        check(VerificationTracker.detect_command(d) is None, "detect: empty dir should have no test command")
-        (d / "Makefile").write_text("all:\n\techo hi\n")
-        check(VerificationTracker.detect_command(d) is None, "detect: Makefile without test target")
-        (d / "Makefile").write_text("test:\n\techo ok\n")
-        check(VerificationTracker.detect_command(d) == "make test", "detect: make test")
-        (d / "pyproject.toml").write_text("[project]\nname='x'\n")
-        check(VerificationTracker.detect_command(d) == "make test", "detect: Makefile wins over pyproject")
-        (d / "Makefile").unlink()
-        check(VerificationTracker.detect_command(d).endswith("-m pytest -q"), "detect: pytest from pyproject")
-    print("PASS: test command detection")
+def scenario_verification_boundaries():
+    files = {**MINI_PROJECT, "tests/test_extra.py": "def test_red(): assert False\n"}
+    script = [tc("partial", "bash", {"command": FULL_SUITE + " tests/test_calc.py"}), final("Done.")]
+    _, _, project, _ = run_scenario("verify_partial", files, script, [],
+                                    env_extra={"TEST_COMMAND": FULL_SUITE, "MAX_FINAL_TEST_RUNS": "1"})
+    _, summary = read_trace(project)
+    check(summary["test_runs"] == summary["final_test_reruns"] == 1 and not summary["verified_at_finish"],
+          "a passing subset must not verify a failing full suite")
+
+    _, _, project, _ = run_scenario("verify_disabled", MINI_PROJECT, [final("Done.")], [])
+    _, summary = read_trace(project)
+    check(summary["test_runs"] == 0 and not summary["verified_at_finish"], "verification must be opt-in")
+
+    files = {**MINI_PROJECT, "tests/test_extra.py":
+             "from pathlib import Path\ndef test_edit(): Path('changed.txt').write_text('changed')\n"}
+    _, state, project, _ = run_scenario("verify_mutating", files, [final("Done."), final("Done.")], [],
+                                        env_extra={"TEST_COMMAND": FULL_SUITE, "MAX_FINAL_TEST_RUNS": "1"})
+    _, summary = read_trace(project)
+    check(len(state.seen) == 2 and not summary["verified_at_finish"]
+          and "changed during" in state.seen[-1]["messages"][-1]["content"],
+          "a green run that changed a tracked file must return to the loop")
+    tracker = VerificationTracker(project, FULL_SUITE)
+    tracker.before_test_run(1)
+    check(not tracker.after_test_run("1 passed in 0.02s", 1)["green"], "nonzero exit must override text")
+    check(not tracker.after_test_run("", 0)["green"], "pytest without a summary must be unverified")
+    print("PASS: verification covers full runs, exit status, tree changes and opt-in")
+
+
+def scenario_baseline_fixture():
+    from benchmarks import run as bench
+    state = MockState([tc("where", "bash", {"command": "pwd"}), final("Done.")], lambda _: 10)
+    CURRENT["state"] = state
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with patch.dict(os.environ, LLM_BASE_URL=f"http://127.0.0.1:{server.server_port}/v1",
+                            LLM_API_KEY="test-key", LLM_MODEL="test-model"):
+                result = bench.run_mode("baseline", bench.MODES["baseline"], "sample", BASE / "bench",
+                                        "inspect the fixture", 30, 2)
+        finally:
+            server.shutdown()
+            thread.join()
+    check(result["status"] == "finished" and len(state.seen) == 2, "baseline failed to complete")
+    check(state.seen[0]["messages"][-1]["content"] == "inspect the fixture", "v2 flags leaked into v1 task")
+    pwd = state.seen[1]["messages"][-1]["content"].strip().splitlines()[-1]
+    check(Path(pwd).resolve() == (BASE / "bench/baseline/project").resolve(), "bash ran outside its fixture")
+    print("PASS: benchmark starts baseline in the fixture copy")
 
 
 def scenario_skills():
@@ -712,7 +750,8 @@ def main():
         scenario_verification_stale_edit()
         scenario_verification_trusted_finish()
         scenario_verification_limit()
-        scenario_test_command_detection()
+        scenario_verification_boundaries()
+        scenario_baseline_fixture()
         scenario_skills()
         scenario_config_guard()
     finally:

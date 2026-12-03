@@ -1,0 +1,37 @@
+{
+  "fixture": "longrange",
+  "task": "Implement the inventory package described in SPEC.md so that every test in tests/ passes. Read SPEC.md completely before writing code and follow it exactly; do not modify SPEC.md, tests/ or skills/. Run the tests to confirm.",
+  "model": "deepseek-flash",
+  "started": "20261203T102401Z",
+  "max_turns": 120,
+  "modes": [
+    {
+      "mode": "compact",
+      "fixture": "longrange",
+      "status": "finished",
+      "turns": 34,
+      "tool_calls": 35,
+      "prompt_tokens": 224127,
+      "completion_tokens": 26742,
+      "total_tokens": 250869,
+      "compaction_calls": 11,
+      "compaction_prompt_tokens": 70692,
+      "compaction_completion_tokens": 16512,
+      "unloaded_tool_calls": 0,
+      "estimated_context_max": 6936,
+      "trace_file": "/Users/edmand46/GolandProjects/loolaharness/benchmarks/runs/20261203T102401Z-57948/compact/traces/20261203T102401Z-dynamic-on-57949.jsonl",
+      "elapsed_s": 154.9,
+      "score": "31/31",
+      "score_value": 1.0,
+      "passed": 31,
+      "tests_total": 31,
+      "protected_intact": true,
+      "imports_ok": true,
+      "failed_by_file": {},
+      "lost_spec_hints": [],
+      "exit_code": 0,
+      "console_log": "/Users/edmand46/GolandProjects/loolaharness/benchmarks/runs/20261203T102401Z-57948/compact/console.log",
+      "error": null
+    }
+  ]
+}

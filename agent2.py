@@ -255,30 +255,10 @@ class VerificationTracker:
 
     # --- command detection -------------------------------------------------
 
-    @classmethod
-    def detect_command(cls, workdir: Path) -> str | None:
-        override = os.getenv("TEST_COMMAND", "").strip()
-        if override:
-            return override
-        makefile = workdir / "Makefile"
-        if makefile.is_file() and re.search(r"^test:\s", makefile.read_text(errors="replace"), re.M):
-            return "make test"
-        if any((workdir / f).exists() for f in ("pyproject.toml", "setup.py", "setup.cfg", "pytest.ini", "tox.ini")):
-            return f"{sys.executable} -m pytest -q"
-        if any(workdir.rglob("test_*.py")) or any(workdir.rglob("*_test.py")):
-            return f"{sys.executable} -m pytest -q"
-        return None
-
     def is_test_command(self, tool: str, arguments: dict[str, Any]) -> bool:
-        if not self.test_command:
-            return False
-        if tool != "bash":
-            return False
-        command = str(arguments.get("command") or "")
-        base = self.test_command.strip()
-        if base in command:
-            return True
-        return "pytest" in command or command.strip() == "make test"
+        return bool(self.test_command and tool == "bash" and set(arguments) == {"command"}
+                    and isinstance(arguments["command"], str)
+                    and arguments["command"].strip() == self.test_command)
 
     # --- tree hash -----------------------------------------------------------
 
@@ -312,10 +292,10 @@ class VerificationTracker:
         if summary is None:
             # make test / other runners: trust the exit code only.
             passed = failed = errors = None
-            green = exit_code == 0
+            green = exit_code == 0 and not re.search(r"\bpytest\b", self.test_command or "")
         else:
             passed, failed, errors = summary
-            green = failed == 0 and errors == 0 and passed > 0
+            green = exit_code == 0 and failed == 0 and errors == 0 and passed > 0
         self.runs += 1
         self.last_result = {"passed": passed, "failed": failed, "errors": errors,
                             "green": green, "turn": self._pending_turn, "exit_code": exit_code}
@@ -335,7 +315,8 @@ class VerificationTracker:
         if not r:
             tests = "tests: not run yet"
         elif r["green"]:
-            tests = f"tests: {r['passed']} passed (turn {r['turn']})"
+            outcome = "command passed" if r["passed"] is None else f"{r['passed']} passed"
+            tests = f"tests: {outcome} (turn {r['turn']})"
         else:
             parts = []
             if r["failed"]:
@@ -344,7 +325,7 @@ class VerificationTracker:
                 parts.append(f"{r['errors']} errors")
             if r["passed"]:
                 parts.insert(0, f"{r['passed']} passed")
-            tests = "tests: " + (", ".join(parts) or "red") + f" (turn {r['turn']})"
+            tests = "tests: not verified: " + (", ".join(parts) or "no passing result") + f" (turn {r['turn']})"
         if r and r["green"]:
             changed = "no" if self.is_verified() else "YES — re-run tests before finishing"
         else:
@@ -371,7 +352,7 @@ class Agent:
         self.last_compaction_turn = 0
         self._truncation_prompts = 0
         self._task_message = ""
-        self.verify = VerificationTracker(cfg.workdir, VerificationTracker.detect_command(cfg.workdir))
+        self.verify = VerificationTracker(cfg.workdir, (os.getenv("TEST_COMMAND") or "").strip() or None)
         self._final_test_runs = 0
         self.metrics: dict[str, Any] = {
             "turns": 0, "llm_calls": 0, "tool_calls": 0,
@@ -380,7 +361,7 @@ class Agent:
             "compaction_completion_tokens": 0, "unloaded_tool_calls": 0,
             "truncated_replies": 0,
             "summarizer_calls": 0, "summary_length_retries": 0, "summary_fallbacks": 0,
-            "test_runs": 0, "final_test_reruns": 0, "stale_finishes_avoided": 0,
+            "final_test_reruns": 0, "stale_finishes_avoided": 0,
             "estimated_context_max": 0,
         }
         cfg.trace_dir.mkdir(parents=True, exist_ok=True)
@@ -521,20 +502,22 @@ Tool catalog:
             yield path
 
     def _tool_bash(self, command: str) -> str:
+        return self._exec_bash(command)[0]
+
+    def _exec_bash(self, command: str) -> tuple[str, int | None]:
         try:
             proc = subprocess.run(command, shell=True, cwd=self.workdir, capture_output=True,
                                   text=True, timeout=self.cfg.bash_timeout)
             out = proc.stdout + (f"\nSTDERR:\n{proc.stderr}" if proc.stderr else "")
-            return f"Exit code: {proc.returncode}\n{out}"
+            return f"Exit code: {proc.returncode}\n{out}", proc.returncode
         except subprocess.TimeoutExpired:
-            return f"Error: command timed out after {self.cfg.bash_timeout}s"
+            return f"Error: command timed out after {self.cfg.bash_timeout}s", None
 
     def run_tests(self, turn: int) -> dict[str, Any]:
-        """Run the project's test command through the tracker (used for the final re-run)."""
+        """Record the complete output before clipping the result shown to the model."""
         assert self.verify.test_command
         self.verify.before_test_run(turn)
-        self._last_test_output = self._tool_bash(self.verify.test_command)
-        exit_code = int(re.match(r"Exit code: (\d+)", self._last_test_output).group(1)) if self._last_test_output.startswith("Exit code:") else None
+        self._last_test_output, exit_code = self._exec_bash(self.verify.test_command)
         return self.verify.after_test_run(self._last_test_output, exit_code)
 
     def _tool_load_tools(self, names: Any) -> str:
@@ -687,9 +670,12 @@ Tool catalog:
             return (f"Error: tool '{name}' is not loaded. Call load_tools(names=[\"{name}\"]) "
                     "first; it becomes callable on the next turn.")
         try:
-            if self.verify.test_command and self.verify.is_test_command(name, arguments):
-                self.verify.before_test_run(self.metrics["turns"])
-            result = self.registry[name].fn(**arguments)
+            if self.verify.is_test_command(name, arguments):
+                outcome = self.run_tests(self.metrics["turns"])
+                self._trace({"event": "test_run", **outcome})
+                result = self._last_test_output
+            else:
+                result = self.registry[name].fn(**arguments)
         except TypeError as exc:
             return f"Error: bad arguments for {name}: {exc}"
         except Exception as exc:  # tool failures go back to the model, not up the stack
@@ -993,7 +979,7 @@ Tool catalog:
             "summarizer_calls": self.metrics["summarizer_calls"],
             "summary_length_retries": self.metrics["summary_length_retries"],
             "summary_fallbacks": self.metrics["summary_fallbacks"],
-            "test_runs": self.metrics["test_runs"],
+            "test_runs": self.verify.runs,
             "final_test_reruns": self.metrics["final_test_reruns"],
             "stale_finishes_avoided": self.metrics["stale_finishes_avoided"],
             "verified_at_finish": self.verify.is_verified(),
@@ -1046,10 +1032,6 @@ Tool catalog:
         self.messages.append({"role": "user", "content": self.TRUNCATION_NOTICE})
         return True
 
-    STALE_TEST_NOTICE = ("You were about to finish, but the code changed after the last green test run, "
-                         "so I re-ran the tests. Result below. If anything fails, fix it and re-run the "
-                         "tests; if everything passes, finish.")
-
     def _final_verify(self, turn: int, content: str) -> bool:
         """Called when the model wants to finish. If tests exist and the tree is not in
         a verified-green state, run the tests once more ourselves. Red -> hand the output
@@ -1066,15 +1048,16 @@ Tool catalog:
               f" — re-running `{self.verify.test_command}` ({self._final_test_runs}/{self.cfg.max_final_test_runs})")
         result = self.run_tests(turn)
         self._trace({"event": "final_test_run", "turn": turn, "attempt": self._final_test_runs, **result})
-        if result["green"]:
-            if was_green:
-                self.metrics["stale_finishes_avoided"] += 1
-            print(f"   → green ({result['passed']} passed). Finishing is safe.")
+        if was_green:
+            self.metrics["stale_finishes_avoided"] += 1
+        if self.verify.is_verified():
+            print("   → Test command passed on the current tree.")
             return False
-        self.metrics["stale_finishes_avoided"] += 1
-        print(f"   → RED ({result['failed']} failed, {result['errors']} errors). Handing back to the model.")
+        notice = ("The tree changed during the test run. A passing run on unchanged files is still needed."
+                  if result["green"] else "The configured test command did not pass. Check the output and fix the issue.")
+        print(f"   → {notice}")
         self.messages.append({"role": "assistant", "content": content or "(finish attempt)"})
-        self.messages.append({"role": "user", "content": self.STALE_TEST_NOTICE + "\n\n" + clip_text(self._last_test_output, 6000)})
+        self.messages.append({"role": "user", "content": notice + "\n\n" + clip_text(self._last_test_output, 6000)})
         return True
 
     def run(self, task: str) -> str:
@@ -1124,12 +1107,6 @@ Tool catalog:
                             result = f"Error: tool arguments must be a JSON object, got {type(arguments).__name__}"
                         else:
                             result = self.dispatch(function, arguments)
-                            if self.verify.test_command and self.verify.is_test_command(function, arguments):
-                                # Snapshot was taken in dispatch() right before the command ran.
-                                exit_code = int(re.match(r"Exit code: (\d+)", result).group(1)) if result.startswith("Exit code:") else None
-                                self.verify.after_test_run(result, exit_code)
-                                self.metrics["test_runs"] = self.verify.runs
-                                self._trace({"event": "test_run", "turn": turn, **{k: self.verify.last_result[k] for k in ("passed", "failed", "errors", "green")}})
                     print(f"   → {clip_text(result, 500)}")
                     self._trace({"event": "tool", "turn": turn, "name": function,
                                  "arguments": clip_text(raw_arguments, 2000),

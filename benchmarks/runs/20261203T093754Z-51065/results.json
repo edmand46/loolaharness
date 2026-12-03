@@ -1,0 +1,37 @@
+{
+  "fixture": "sample",
+  "task": "Fix all failing tests in this project. Run the tests to confirm they pass. Do not modify anything under tests/.",
+  "model": "deepseek-flash",
+  "started": "20261203T093754Z",
+  "max_turns": 60,
+  "modes": [
+    {
+      "mode": "static",
+      "fixture": "sample",
+      "status": "finished",
+      "turns": 8,
+      "tool_calls": 12,
+      "prompt_tokens": 24460,
+      "completion_tokens": 1349,
+      "total_tokens": 25809,
+      "compaction_calls": 0,
+      "compaction_prompt_tokens": 0,
+      "compaction_completion_tokens": 0,
+      "unloaded_tool_calls": 0,
+      "estimated_context_max": 4091,
+      "trace_file": "/Users/edmand46/GolandProjects/loolaharness/benchmarks/runs/20261203T093754Z-51065/static/traces/20261203T093754Z-static-off-51067.jsonl",
+      "elapsed_s": 11.9,
+      "score": "8/8",
+      "score_value": 1.0,
+      "passed": 8,
+      "tests_total": 8,
+      "protected_intact": true,
+      "imports_ok": true,
+      "failed_by_file": {},
+      "lost_spec_hints": [],
+      "exit_code": 0,
+      "console_log": "/Users/edmand46/GolandProjects/loolaharness/benchmarks/runs/20261203T093754Z-51065/static/console.log",
+      "error": null
+    }
+  ]
+}
