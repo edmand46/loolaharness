@@ -43,6 +43,12 @@ STATUS_MARKER = "[Status at last compaction]"
 HASH_SKIP_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache",
                   ".mypy_cache", ".ruff_cache", "dist", "build", ".tox", ".eggs", "traces"}
 
+# Some endpoints return tool invocations as text even when the request has no tools.
+SUMMARY_CALL_MARKUP = re.compile(
+    r"^\s*<(?:[｜|]{1,2}DSML[｜|]{1,2}\s+(?:calls|tool_calls?|invoke)\b|tool_calls?\b)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
 COMPACT_SYSTEM_PROMPT = """\
 You are compacting a coding-agent session so it can continue with less context.
 If the conversation already contains an earlier summary (under "[Context summary
@@ -888,16 +894,21 @@ Tool catalog:
         for attempt, prompt in enumerate((COMPACT_SYSTEM_PROMPT, COMPACT_RETRY_SYSTEM_PROMPT), 1):
             self.metrics["summarizer_calls"] += 1
             try:
-                content, _, usage = self._call_llm(
+                content, tool_calls, usage = self._call_llm(
                     [{"role": "system", "content": prompt}, {"role": "user", "content": text}],
                     None, max_tokens, "compaction")
             except (ContextOverflow, LLMError) as exc:
                 print(f"⚠️  Summary attempt {attempt} failed ({str(exc)[:200]})")
                 break
             finish = usage.get("_finish_reason")
+            is_call = tool_calls or finish in ("tool_calls", "function_call") or SUMMARY_CALL_MARKUP.search(content or "")
             self._trace({"event": "summary_attempt", "turn": self.metrics["turns"],
                          "attempt": attempt, "finish_reason": finish,
-                         "content_chars": len(content or "")})
+                         "content_chars": len(content or ""),
+                         **({"rejection": "tool_call"} if is_call else {})})
+            if is_call:
+                print("⚠️  Summarizer returned a tool invocation. Keeping the previous context.")
+                break
             if finish == "length":
                 print(f"✂️  Summary attempt {attempt} cut off at max_tokens={max_tokens}"
                       + (" — retrying with a terse prompt" if attempt == 1 else " — falling back to elide"))

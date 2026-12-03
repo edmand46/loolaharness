@@ -552,6 +552,48 @@ def scenario_summary_empty_no_retry():
     print("PASS: empty summary -> fallback without retry")
 
 
+def scenario_summary_rejects_tool_call():
+    # Turn 12 of the published inventory trace returned this text with finish_reason=stop.
+    dsml = '<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name="bash">\n<｜｜DSML｜｜ parameter name="command" string="true">cat skills/project-rules/SKILL.md; echo ---; for f in tests/*.py; do echo "== $f"; cat "$f"; done</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>'
+    fact = "On equal scores, keep the first entry."
+    cfg = agent2.Config(base_url="http://unused", api_key="unused", model="mock", workdir=BASE,
+                        trace_dir=BASE / "summary_guard", context_window=6000, compact_at=0.5)
+    agent = Agent(cfg)
+    agent._task_message = "Implement ranking."
+    agent.messages = [{"role": "system", "content": "system"},
+                      {"role": "user", "content": agent._task_message},
+                      {"role": "user", "content": fact}]
+
+    def append_turn(i):
+        agent.messages.extend([tc(str(i), "bash", {"command": "ls"}),
+                               {"role": "tool", "tool_call_id": str(i), "content": "x" * 10000}])
+
+    append_turn(1)
+    valid = ("Progress: " + fact, [], {"_finish_reason": "stop"})
+    with patch.object(agent, "_call_llm", return_value=valid) as llm:
+        agent._compact()
+        check(fact in llm.call_args.args[0][-1]["content"], "guard: earlier user constraint was not summarized")
+    previous = agent.messages[1]["content"]
+    check(SUMMARY_MARKER in previous and fact in previous, "guard: first summary lost the user constraint")
+    check(not any(m["content"] == fact for m in agent.messages), "guard: raw clarification should be compacted")
+
+    call = tc("invalid", "bash", {"command": "ls"})["tool_calls"]
+    for i, reply in enumerate([(dsml, [], {"_finish_reason": "stop"}),
+                               ("Some progress", call, {"_finish_reason": "stop"}),
+                               ("Some progress", [], {"_finish_reason": "tool_calls"})], 2):
+        append_turn(i)
+        with patch.object(agent, "_call_llm", return_value=reply) as llm:
+            agent._compact()
+            check(llm.call_count == 1, "guard: unexpected retry for a tool invocation")
+        check(agent.messages[1]["content"] == previous, "guard: call replaced the last usable summary")
+        check_pairing(agent.messages, "guard fallback")
+        check(agent.messages[-1]["tool_call_id"] == str(i), "guard: lost the latest tool result")
+    check(agent.metrics["summary_fallbacks"] == 3, "guard: rejected replies not counted")
+    records = [json.loads(line) for line in agent.trace_path.read_text().splitlines()]
+    check(sum(r.get("rejection") == "tool_call" for r in records) == 3, "guard: rejection missing from trace")
+    print("PASS: tool-call replies preserve the previous summary and a conversation-only requirement")
+
+
 def scenario_summary_chain():
     """Regression: on the 2nd+ compaction the summarizer must see the previous
     summary (facts survive across compactions) and the new summary must REPLACE the
@@ -799,6 +841,7 @@ def main():
         scenario_compaction_cooldown()
         scenario_truncation()
         scenario_summary_chain()
+        scenario_summary_rejects_tool_call()
         scenario_summary_retry_succeeds()
         scenario_summary_fallback_on_double_length()
         scenario_summary_empty_no_retry()
