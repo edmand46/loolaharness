@@ -1,6 +1,8 @@
 """Unit tests for the package's pure functions: no server, no agent."""
 from __future__ import annotations
 
+import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -171,6 +173,17 @@ def test_workspace_refuses_paths_that_leave_the_root(tmp_path):
     assert ws.relative(tmp_path / "sub" / "a.py") == "sub/a.py"
     with pytest.raises(ValueError, match="path escapes workspace"):
         ws.resolve("../outside.txt")
+
+
+def test_shell_commands_do_not_inherit_the_harness_credentials(tmp_path, monkeypatch):
+    monkeypatch.setenv("LLM_API_KEY", "sk-not-for-the-model")
+    monkeypatch.setenv("LLM_MODEL", "m")
+    code = ("import os; print(sorted(k for k in os.environ if k.startswith('LLM_')), "
+            "bool(os.environ['PATH']))")
+    out, exit_code = Workspace(tmp_path, 20).run(f'{sys.executable!r} -c "{code}"')
+    # The key is in the harness's environment, not in the command's; PATH still is.
+    assert os.environ["LLM_API_KEY"] == "sk-not-for-the-model"
+    assert exit_code == 0 and out == "Exit code: 0\n[] True\n"
 
 
 def test_parse_skill_reads_front_matter_and_falls_back_to_the_folder_name(tmp_path):

@@ -8,6 +8,7 @@ the model, never up the stack. Every path resolves to a file under the workspace
 from __future__ import annotations
 
 import fnmatch
+import os
 import re
 import subprocess
 from collections.abc import Callable, Iterator
@@ -24,6 +25,16 @@ from loolaharness.verification import VerificationTracker
 # Never searched and never listed: version control, environments, build output, traces.
 SKIP_DIRS = frozenset({".git", ".venv", "__pycache__", "node_modules", "traces",
                        "dist", "build", ".mypy_cache", ".pytest_cache"})
+
+# The harness's own credentials. They are loaded into the environment for the API client
+# and must stop there: a command the model asked for could quote them back into its
+# context, the console and every log that copies tool output.
+SECRET_PREFIXES = ("LLM_",)
+
+
+def child_env() -> dict[str, str]:
+    """The environment of a shell command: everything the harness has, minus the secrets."""
+    return {name: value for name, value in os.environ.items() if not name.startswith(SECRET_PREFIXES)}
 
 
 @dataclass
@@ -101,7 +112,7 @@ class Workspace:
         """Run a shell command in the root. A timeout yields (message, None)."""
         try:
             proc = subprocess.run(command, shell=True, cwd=self.root, capture_output=True, text=True,
-                                  timeout=self.bash_timeout)
+                                  timeout=self.bash_timeout, env=child_env())
             out = proc.stdout + (f"\nSTDERR:\n{proc.stderr}" if proc.stderr else "")
             return f"Exit code: {proc.returncode}\n{out}", proc.returncode
         except subprocess.TimeoutExpired:
