@@ -60,7 +60,7 @@ class Agent:
         try:
             for turn in range(1, self.cfg.max_turns + 1):
                 self.metrics.turns = turn
-                self.report.turn_banner(turn)
+                self.report.turn_banner(turn, self.compactor.estimate(self.messages, self.tools.schemas()))
                 self.messages = self.compactor.maybe_compact(self.messages, task=task, turn=turn,
                                                              schemas=self.tools.schemas())
                 if self._handle_reply(turn, self._call_turn()):
@@ -83,7 +83,8 @@ class Agent:
             estimated = self.compactor.estimate(self.messages, schemas)
             self.metrics.estimated_context_max = max(self.metrics.estimated_context_max, estimated)
             try:
-                reply = self.llm.complete(self.messages, schemas, self.cfg.max_output_tokens, "main")
+                with self.report.status(f"model · turn {self.metrics.turns}"):
+                    reply = self.llm.complete(self.messages, schemas, self.cfg.max_output_tokens, "main")
                 self.compactor.anchor(reply.usage, len(self.messages), schemas)
                 return reply
             except ContextOverflow:
@@ -110,8 +111,9 @@ class Agent:
             self.metrics.tool_calls += 1
             name = tool_call["function"]["name"]
             raw_arguments = tool_call["function"].get("arguments") or "{}"
-            self.report.tool_call(name, raw_arguments)
-            result = self._execute(name, raw_arguments, turn)
+            label = self.report.tool_call(name, raw_arguments)
+            with self.report.status(label):
+                result = self._execute(name, raw_arguments, turn)
             self.report.tool_done(turn, name, raw_arguments, result)
             self.messages.append(tool_message(tool_call["id"], result))
         return False
@@ -137,7 +139,7 @@ class Agent:
         self.finished = True
         elapsed = round(time.monotonic() - self.started_at, 2) if self.started_at else 0.0
         self.report.run_summary(status, test_runs=self.verify.runs, verified_at_finish=self.verify.is_verified(),
-                                elapsed_s=elapsed)
+                                elapsed_s=elapsed, test_command=self.verify.test_command)
 
     # --- when the reply is not an answer --------------------------------------
 
@@ -166,7 +168,8 @@ class Agent:
         self.metrics.final_test_reruns += 1
         stale = bool(self.verify.last_result and self.verify.last_result["green"])
         self.report.final_test_rerun(stale=stale, command=self.verify.test_command, attempt=self._final_test_runs)
-        outcome, output = self.tools.run_test_command(turn)
+        with self.report.status(f"tests · {self.verify.test_command}"):
+            outcome, output = self.tools.run_test_command(turn)
         self.report.final_test_run(turn, self._final_test_runs, outcome)
         if stale:
             self.metrics.stale_finishes_avoided += 1

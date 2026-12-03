@@ -1,14 +1,20 @@
 """Unit tests for the package's pure functions: no server, no agent."""
 from __future__ import annotations
 
+import contextlib
+import io
+import json
 import os
 import sys
 from pathlib import Path
 
 import pytest
+from rich.console import Console
 
+from loolaharness import layout
 from loolaharness.compaction import Compactor, elide_tool_results, flatten, recent_cut, summary_budget
 from loolaharness.config import Config, ConfigError
+from loolaharness.layout import result_block, tool_call, tool_result, turn_header
 from loolaharness.llm import Reply, Usage, assistant_message, tool_message, user_message
 from loolaharness.prompts import STATUS_MARKER, next_step_hint, system_prompt
 from loolaharness.reporting import Reporter
@@ -222,3 +228,100 @@ def test_tree_hash_follows_the_files_and_ignores_caches(tmp_path):
 ])
 def test_parse_pytest_summary(output, expected):
     assert parse_pytest_summary(output) == expected
+
+
+# --- console: the lines -------------------------------------------------------------------
+
+def plain(lines):
+    return [line.plain for line in lines]
+
+
+def reporter_in(path: Path) -> Reporter:
+    cfg = Config(base_url="http://x", api_key="k", model="m", workdir=path, trace_dir=path / "traces",
+                 tools="dynamic", compaction="on", context_window=6000, compact_at=0.5)
+    return Reporter(cfg)
+
+
+def test_turn_header_is_one_line_with_the_gauge_and_the_compaction_tick():
+    header = turn_header(4, 3266, 6000, 3000).plain
+    # A fixed width whatever the terminal: the golden console must not depend on COLUMNS.
+    assert len(header) == layout.HEADER_WIDTH
+    assert header.startswith("── turn 4 ─") and header.endswith("─ ctx ▮▮▮▮▮│▯▯▯▯ 3 266 / 6 000")
+    # Over the threshold the tick is filled in; without compaction there is no tick at all.
+    assert turn_header(5, 5901, 6000, 3000).plain.endswith(" ctx ▮▮▮▮▮▮▮▮▮▯ 5 901 / 6 000")
+    assert turn_header(1, 612, 6000, None).plain.endswith(" ctx ▮▯▯▯▯▯▯▯▯▯ 612 / 6 000")
+
+
+def test_tool_call_shows_a_shell_command_with_its_line_breaks_and_other_tools_on_one_line():
+    command = "cat > a.py <<'EOF'\nprint(1)\nprint(2)\nprint(3)\nEOF\n"
+    lines, label = tool_call("bash", json.dumps({"command": command}))
+    assert plain(lines) == ["$ cat > a.py <<'EOF'", "  print(1)", "  print(2)", "  print(3)", "  … 1 more line"]
+    assert label == "bash · cat > a.py <<'EOF'"
+    call, label = tool_call("edit_file", json.dumps({"path": "a.py", "old_string": "x" * 80, "new_string": "y"}))
+    assert plain(call) == ["edit_file(path='a.py', old_string='" + "x" * 59 + "…', new_string='y')"]
+    assert label == "edit_file"
+    assert plain(tool_call("grep", "{not json")[0]) == ["grep({not json)"]
+
+
+def test_tool_result_keeps_a_status_line_and_the_first_lines_of_the_body():
+    body = "\n".join(f"line {i}" for i in range(20))
+    result = "Exit code: 1\n" + body
+    lines = plain(tool_result(result))
+    assert lines[0] == f"  exit 1 · {layout.thousands(len(result))} chars · first 8 of 20 lines"
+    assert lines[1:9] == [f"  line {i}" for i in range(8)] and lines[9] == "  … 12 more lines"
+    assert plain(tool_result("Exit code: 0\n")) == ["  exit 0 · 13 chars · 0 lines"]
+    assert plain(tool_result("Exit code: 0\nok\n")) == ["  exit 0 · 16 chars · 1 line", "  ok"]
+    assert plain(tool_result("Error: unknown tool 'x'")) == ["  Error: unknown tool 'x'"]
+    assert plain(tool_result("   1\timport os\n")) == ["     1\timport os"]
+    assert plain(tool_result("x" * 300)) == ["  " + "x" * 199 + "…"]
+    # An empty line in the body stays empty: no padding to trim from logs.
+    assert plain(tool_result("Loaded.\n\nDEMO BODY: haiku.\n")) == ["  Loaded.", "", "  DEMO BODY: haiku."]
+
+
+def test_result_block_says_whether_the_tree_was_verified():
+    summary = {"status": "finished", "verified_at_finish": True, "elapsed_s": 39.43, "turns": 7, "tool_calls": 6,
+               "compaction_calls": 2, "prompt_tokens": 36059, "completion_tokens": 7500,
+               "compaction_prompt_tokens": 9864, "compaction_completion_tokens": 2500,
+               "cached_tokens": 19470, "trace_file": "traces/t.jsonl"}
+    assert plain(result_block(summary, "pytest -q")) == [
+        "result",
+        "  status  finished · verified · 39.43s",
+        "  turns   7 · tool calls 6 · compactions 2",
+        "  tokens  36 059 in / 7 500 out · 12 364 on compaction",
+        "  cache   54% of the prompt tokens",
+        "  tests   pytest -q",
+        "  trace   traces/t.jsonl"]
+    unverified = result_block({**summary, "verified_at_finish": False}, "pytest -q")
+    assert plain(unverified)[1].endswith("NOT verified · 39.43s")
+    # Without a test command there is no verdict to give.
+    assert plain(result_block(summary, None))[1] == "  status  finished · 39.43s"
+
+
+def test_console_is_plain_text_in_a_pipe_and_quotes_brackets_verbatim(tmp_path):
+    report = reporter_in(tmp_path)
+    result = "Exit code: 0\n[dynamic/on] :smile:\n"
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        report.tool_call("bash", json.dumps({"command": "echo [dynamic/on] :smile: $X"}))
+        report.tool_done(1, "bash", "{}", result)
+        report.turn_banner(1, 612)
+    assert out.getvalue() == ("$ echo [dynamic/on] :smile: $X\n"
+                              f"  exit 0 · {len(result)} chars · 1 line\n"
+                              "  [dynamic/on] :smile:\n"
+                              "\n" + turn_header(1, 612, 6000, 3000).plain + "\n")
+    assert "\x1b" not in out.getvalue()
+
+
+def test_status_line_is_written_only_in_a_terminal(tmp_path):
+    report = reporter_in(tmp_path)
+    quiet = io.StringIO()
+    with contextlib.redirect_stdout(quiet), report.status("model · turn 1"):
+        pass
+    assert quiet.getvalue() == ""
+    # A terminal gets a spinner line with the label while the work is on. The label is text,
+    # not markup: brackets in a command must not raise or vanish.
+    report.console = Console(force_terminal=True, file=io.StringIO(), soft_wrap=True,
+                             markup=False, highlight=False, emoji=False)
+    with report.status("bash · [x] pytest"):
+        written = report.console.file.getvalue()
+    assert "bash · [x] pytest" in written and "\x1b" in written
