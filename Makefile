@@ -1,0 +1,27 @@
+PY := .venv/bin/python
+UV := uv
+FIXTURE ?= sample
+BENCH_TASK ?=
+MODES ?=
+
+.PHONY: setup test benchmarks benchmark-longrange clean
+
+setup:
+	$(UV) venv --python 3.13
+	$(UV) pip install -r requirements.txt -r requirements-dev.txt
+
+test:
+	$(PY) test_smoke.py
+	$(PY) test_smoke2.py
+
+# Tool-loading benchmark: baseline vs static vs dynamic on the small fixture.
+benchmarks:
+	$(PY) benchmarks/run.py --fixture $(FIXTURE) $(if $(MODES),--modes $(MODES),) $(if $(BENCH_TASK),--task "$(BENCH_TASK)",)
+
+# Context-retention benchmark: compaction every few turns vs an oracle run without compaction.
+benchmark-longrange:
+	$(PY) benchmarks/run.py --fixture longrange $(if $(MODES),--modes $(MODES),)
+
+clean:
+	rm -rf benchmarks/runs traces .smoke2
+	find . -path ./.venv -prune -o -name '__pycache__' -type d -prune -exec rm -rf {} +
