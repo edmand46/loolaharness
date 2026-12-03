@@ -20,7 +20,7 @@ from loolaharness.config import Config
 from loolaharness.llm import ContextOverflow, LLMClient, LLMError, Usage, user_message
 from loolaharness.prompts import SUMMARY_CALL_MARKUP, SUMMARY_MARKER, SUMMARY_PROMPTS, next_step_hint
 from loolaharness.reporting import Reporter
-from loolaharness.text import clip_text, estimate_messages, estimate_tokens
+from loolaharness.text import clip_text, estimate_messages, estimate_tokens, truncate_line
 from loolaharness.verification import VerificationTracker
 
 
@@ -181,7 +181,9 @@ class Compactor:
         summary = self.summarize(messages[1:cut], budget) if cut > 2 else None
         accepted = bool(summary) and estimate_tokens(summary) <= 2 * budget
         if accepted:
-            history = prefix(summary, clip_text(next_step_hint(summary), 160)) + messages[cut:]
+            # The full NEXT line sits in the summary body below; the status line quotes a
+            # one-line cut of it.
+            history = prefix(summary, truncate_line(next_step_hint(summary), 160)) + messages[cut:]
             elided = 0
         else:
             # Older turns only: the newest turn's results stay readable.

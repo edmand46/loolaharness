@@ -8,12 +8,19 @@ from typing import Any
 def clip_text(text: str, limit: int) -> str:
     """Keep the head and the tail of `text`; the marker in between says how much went
     missing. Tool output and replies are clipped this way because the interesting part is
-    often at the end — pytest's counts, the last lines of a traceback."""
+    often at the end — pytest's counts, the last lines of a traceback. A limit too small
+    to leave room for a tail keeps the head alone."""
     if len(text) <= limit:
         return text
     head = int(limit * 0.7)
     tail = max(0, limit - head - 60)
-    return text[:head] + f"\n...[{len(text) - head - tail} chars clipped]...\n" + text[-tail:]
+    # `text[-0:]` is the whole text, hence the guard: no room for a tail means no tail.
+    return text[:head] + f"\n...[{len(text) - head - tail} chars clipped]...\n" + (text[-tail:] if tail else "")
+
+
+def truncate_line(text: str, limit: int) -> str:
+    """Cut a single-line quote at `limit` characters, marking the cut with an ellipsis."""
+    return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
 def estimate_tokens(text: str) -> int:

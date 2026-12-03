@@ -5,11 +5,12 @@ from pathlib import Path
 
 import pytest
 
-from loolaharness.compaction import elide_tool_results, flatten, recent_cut, summary_budget
+from loolaharness.compaction import Compactor, elide_tool_results, flatten, recent_cut, summary_budget
 from loolaharness.config import Config, ConfigError
-from loolaharness.llm import Usage, assistant_message, tool_message, user_message
-from loolaharness.prompts import next_step_hint, system_prompt
-from loolaharness.text import clip_text, estimate_messages, estimate_tokens
+from loolaharness.llm import Reply, Usage, assistant_message, tool_message, user_message
+from loolaharness.prompts import STATUS_MARKER, next_step_hint, system_prompt
+from loolaharness.reporting import Reporter
+from loolaharness.text import clip_text, estimate_messages, estimate_tokens, truncate_line
 from loolaharness.tools import Workspace, parse_skill
 from loolaharness.verification import VerificationTracker, parse_pytest_summary
 
@@ -29,11 +30,15 @@ def test_clip_text_keeps_short_text_and_the_ends_of_long_text():
     assert len(clipped) < 500
 
 
-@pytest.mark.xfail(strict=True, reason="known defect, kept as is by the package split: with a limit under "
-                                       "about 131 chars the tail is 0 and text[-0:] is the whole text, "
-                                       "so nothing gets clipped")
-def test_clip_text_clips_even_with_a_small_limit():
-    assert len(clip_text("a" * 500 + "END", 100)) < 110
+def test_clip_text_keeps_the_head_alone_when_the_limit_leaves_no_room_for_a_tail():
+    # 100 * 0.7 = 70 characters of head; 100 - 70 - 60 leaves nothing for a tail. This used
+    # to return the whole text after the marker, because text[-0:] is the whole text.
+    assert clip_text("a" * 500 + "END", 100) == "a" * 70 + "\n...[433 chars clipped]...\n"
+
+
+def test_truncate_line_marks_the_cut_with_an_ellipsis():
+    assert truncate_line("short", 10) == "short"
+    assert truncate_line("x" * 300, 160) == "x" * 159 + "…"
 
 
 def test_estimate_tokens_is_never_zero():
@@ -99,6 +104,24 @@ def test_summary_budget_is_clamped_to_the_window():
     assert summary_budget(6000) == 1024        # a small window still gets a readable summary
     assert summary_budget(16000) == 1280       # eight percent of the window
     assert summary_budget(128000) == 1500      # a large window does not get an endless one
+
+
+def test_compaction_quotes_a_long_next_hint_as_one_line(tmp_path):
+    cfg = Config(base_url="http://x", api_key="k", model="m", workdir=tmp_path, trace_dir=tmp_path / "traces",
+                 context_window=6000, compact_at=0.5, keep_recent_ratio=0.02)
+
+    class Summariser:
+        def complete(self, messages, tools, max_tokens, purpose):
+            return Reply("facts.\nNEXT: " + "do the thing, " * 20, [], Usage(finish_reason="stop"))
+
+    history = ([{"role": "system", "content": "s"}, user_message("task")]
+               + bash_turn("a", "x" * 100) + bash_turn("b", "y" * 100))
+    compactor = Compactor(cfg, Summariser(), VerificationTracker(tmp_path, None), Reporter(cfg))
+    compacted = compactor.compact(history, task="task", turn=1, schemas=[])
+    status = compacted[1]["content"].split("\n")[0]
+    # The status line stays one line and marks the cut; the whole NEXT line sits in the summary.
+    assert status.startswith(STATUS_MARKER) and status.endswith("…")
+    assert "NEXT: do the thing" in compacted[1]["content"]
 
 
 # --- llm: the shapes ---------------------------------------------------------------------
