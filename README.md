@@ -27,18 +27,18 @@ If the project has a full-suite command, set `TEST_COMMAND` to it. The harness r
 
 ## Benchmark results
 
-Selected historical runs with `deepseek-flash`, one run per row. The [grader](benchmarks/grade.py) runs the fixture tests independently and checks protected files. Input and output tokens are totals across all model calls, including summarization. These runs predate the final-verification change.
+One run per row with `deepseek-flash`. The [grader](benchmarks/grade.py) runs the fixture tests independently and checks protected files. Input and output tokens are totals across all model calls, including summarization. The calculator rows predate final verification. The [inventory results](benchmarks/runs/20261203T105457Z-63302/results.json) were measured on commit `ead4720` with verification enabled.
 
 | Task | Mode | Tests passed | Turns | Input tokens | Output tokens | Compactions |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | Fix a calculator | Static tools, compaction off | 8/8 | 7 | 21,280 | 1,637 | 0 |
 | Fix a calculator | Dynamic tools, compaction on | 8/8 | 7 | 14,412 | 1,301 | 0 |
-| Implement inventory from [SPEC.md](benchmarks/longrange_project/SPEC.md) | Dynamic tools, compaction off | 31/31 | 9 | 57,585 | 4,312 | 0 |
-| Same inventory task | Dynamic tools, compaction on | 31/31 | 34 | 224,127 | 26,742 | 11 |
+| Implement inventory from [SPEC.md](benchmarks/longrange_project/SPEC.md) | Dynamic tools, compaction off | 31/31 | 8 | 42,383 | 4,154 | 0 |
+| Same inventory task | Dynamic tools, compaction on | 31/31 | 5 | 26,499 | 4,974 | 1 |
 
 On the calculator task, the first request went from 9 schemas and 1,330 input tokens to 2 schemas and 770. The dynamic run used `bash` for all six tool calls. It never needed to load another tool.
 
-On inventory, the compaction threshold was 3,000 tokens (50% of a 6,000-token local window). The control had compaction off and a 200,000-token window setting. Both passed all 31 tests. The compact run used **4.05× as many total tokens** and the agent reread the spec seven times after the first compaction.
+On inventory, the compaction threshold was 3,000 tokens (50% of a 6,000-token local window). The control had compaction off and a 200,000-token window setting. Both passed all 31 tests and finished with `verified_at_finish=true`. The compact run used **32.4% fewer total tokens** (31,473 versus 46,537) and took 26.7 seconds versus 21.0. The earlier pair used 4.05× more tokens with compaction. With one run per mode on this revision, the size and direction of the effect remain uncertain.
 
 To repeat both comparisons with your endpoint, run the following from the repository root.
 
