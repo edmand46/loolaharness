@@ -54,6 +54,7 @@ class MockState:
         # to a normal complete summary once exhausted.
         self.summary_script = list(summary_script or [])
         self.seen = []
+        self.reject_thinking = False   # answer 400 "unrecognized argument" to any request carrying `thinking`
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -68,6 +69,15 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", 0))
         body = json.loads(self.rfile.read(length) or b"{}")
         state.seen.append(body)
+        if state.reject_thinking and "thinking" in body:
+            data = json.dumps({"error": {"message": "Unrecognized request argument supplied: thinking",
+                                         "type": "invalid_request_error", "param": "thinking"}}).encode()
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         index = len(state.seen)
         messages = body.get("messages") or []
         summarizing = any(
@@ -133,7 +143,8 @@ def check_pairing(messages, label):
     check(not pending, f"{label}: unresolved tool calls at the end of the request")
 
 
-def run_scenario(name, files, script, cli, usage_fn=None, env_extra=None, summary_script=None):
+def run_scenario(name, files, script, cli, usage_fn=None, env_extra=None, summary_script=None,
+                 reject_thinking=False):
     workdir = BASE / name
     shutil.rmtree(workdir, ignore_errors=True)
     workdir.mkdir(parents=True)
@@ -143,6 +154,7 @@ def run_scenario(name, files, script, cli, usage_fn=None, env_extra=None, summar
         target.write_text(content)
 
     state = MockState(script, usage_fn or (lambda index: 100), summary_script)
+    state.reject_thinking = reject_thinking
     CURRENT["state"] = state
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -323,41 +335,67 @@ def scenario_compaction():
 
 
 def scenario_request_budget():
-    # The last turn alone is too large: both parallel bash results must reach the summarizer.
+    """An unread turn — even one larger than the whole target — is never summarised away
+    while it fits in the window: the model asked for that output and has to see it. The
+    trace then reports the target as missed instead of meeting it at the model's expense."""
+    # The last turn alone is too large for the target: both parallel bash results must reach the model.
     scripts = [tc_many([("a", "bash", {"command": "cat rules.txt"}),
                         ("b", "bash", {"command": "cat cases.txt"})]), final("Done.")]
-    files = {"rules.txt": "A" * 1880 + "RULE=17", "cases.txt": "B" * 7970 + "CASE=23"}
+    files = {"rules.txt": "RULE=17\n" + "A" * 1880, "cases.txt": "B" * 7970 + "\nCASE=23"}
     _, state, workdir, _ = run_scenario(
         "request_budget", files, scripts, ["--context-window", "6000"],
         usage_fn=lambda _: 900, env_extra={"COMPACT_AT": "0.5"},
         summary_script=[("RULE=17 and CASE=23. Next: implement.", "stop")])
-    requests = summarizer_requests(state)
-    check(len(requests) == 1, "budget: expected one summary attempt")
-    source = requests[0]["messages"][-1]["content"]
-    check(all(x in source for x in ("cat rules.txt", "cat cases.txt", "RULE=17", "CASE=23")),
-          "budget: summarizer lost part of the evicted multi-tool turn")
+    check(not summarizer_requests(state),
+          "budget: nothing is older than the unread turn, so there is nothing to summarise")
     last = state.seen[-1]
     check_pairing(last["messages"], "after oversized turn")
-    check(len(last["messages"]) == 2 and all(x in last["messages"][1]["content"]
-          for x in ("do the test task", "RULE=17", "CASE=23")), "budget: lost task or summary")
-    estimate = agent2.estimate_messages(last["messages"]) + agent2.estimate_tokens(json.dumps(last["tools"]))
+    check([m["role"] for m in last["messages"]] == ["system", "user", "assistant", "tool", "tool"]
+          and "RULE=17" in last["messages"][3]["content"] and "CASE=23" in last["messages"][4]["content"],
+          "budget: the unread oversized turn was cut down")
     records, _ = read_trace(workdir)
     event, = (r for r in records if r["event"] == "compaction")
-    check(event["target_met"] and estimate == event["est_after"] <= event["target_tokens"] == 2400,
-          "budget: assembled request exceeded target")
-    print("PASS: oversized parallel tool turn fits the whole-request budget after compaction")
+    check(event["reason"] == "no_older_turns" and event["strategy"] == "elide-only"
+          and event["kept_last_turn"] and not event["target_met"] and event["elided_tool_results"] == 0,
+          f"budget: wrong account of an unreachable target: {event}")
+
+    # Only a provider that has already refused the request may cost that turn, and only
+    # when it cannot fit in the window at all: then everything goes to the summarizer.
+    cfg = agent2.Config(base_url="http://unused", api_key="unused", model="mock", workdir=BASE,
+                        trace_dir=BASE / "request_budget_forced", context_window=1500, compact_at=0.5)
+    agent = Agent(cfg)
+    agent._task_message = "do the test task"
+    agent.messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "do the test task"},
+                      scripts[0],
+                      {"role": "tool", "tool_call_id": "a", "content": "Exit code: 0\n" + files["rules.txt"]},
+                      {"role": "tool", "tool_call_id": "b", "content": "Exit code: 0\n" + files["cases.txt"]}]
+    reply = ("RULE=17 and CASE=23.\nNEXT: implement.", [], {"_finish_reason": "stop"})
+    with patch.object(agent, "_call_llm", return_value=reply) as llm:
+        with contextlib.redirect_stdout(io.StringIO()):
+            agent._compact(force=True)
+    source = llm.call_args.args[0][-1]["content"]
+    check(all(x in source for x in ("cat rules.txt", "cat cases.txt", "RULE=17", "CASE=23")),
+          "budget: summarizer lost part of the oversized multi-tool turn")
+    check([m["role"] for m in agent.messages] == ["system", "user"] and all(
+        x in agent.messages[1]["content"] for x in ("do the test task", "RULE=17", "CASE=23", "next: implement.")),
+        "budget: lost task, summary or NEXT hint")
+    check_pairing(agent.messages, "forced compaction")
+    shutil.rmtree(BASE / "request_budget_forced", ignore_errors=True)
+    print("PASS: an unread oversized turn is kept; only a refused request may cost it")
 
 
 def scenario_budget_fallbacks():
     cfg = agent2.Config(base_url="http://x", api_key="k", model="m", workdir=BASE,
                         trace_dir=BASE / "budget_fallback", context_window=6000, compact_at=0.5)
-    for reason, task in (("fixed_prefix_exceeds_target", "TASK" * 3000),
-                         ("summary_exceeds_target", "TASK")):
+    big = "Z" * 12000
+    for reason, task, turns in (("fixed_prefix_exceeds_target", "TASK" * 3000, 1),
+                                ("summary_exceeds_target", "TASK", 2)):
         agent = Agent(cfg)
         agent._task_message = task
-        agent.messages = [{"role": "system", "content": "system"}, {"role": "user", "content": task},
-                          tc("big", "bash", {"command": "cat file"}),
-                          {"role": "tool", "tool_call_id": "big", "content": "Z" * 12000}]
+        agent.messages = [{"role": "system", "content": "system"}, {"role": "user", "content": task}]
+        for index in range(turns):
+            agent.messages += [tc(str(index), "bash", {"command": "cat file"}),
+                               {"role": "tool", "tool_call_id": str(index), "content": big}]
         calls = []
         def too_large(prefix, max_tokens):
             calls.append(max_tokens)
@@ -366,13 +404,18 @@ def scenario_budget_fallbacks():
         agent._compact()
         event = json.loads(agent.trace_path.read_text().splitlines()[-1])
         check(event["reason"] == reason and event["strategy"] == "elide-only", "budget: wrong fallback")
+        # Only turns older than the newest one are worth a summary call.
         check(len(calls) == int(reason == "summary_exceeds_target"), "budget: unnecessary summary call")
-        check(agent.messages[1]["content"] == task and len(agent.messages) == 4 and
-              agent.messages[-1]["content"].startswith("[tool result elided"), "budget: lost history")
+        check(agent.messages[1]["content"] == task and len(agent.messages) == 2 + 2 * turns,
+              "budget: lost history")
+        # Whatever happens to the target, the result the model has not read yet stays intact.
+        check(agent.messages[-1]["content"] == big, "budget: the unread result was cut")
         check_pairing(agent.messages, "budget fallback")
         if reason == "fixed_prefix_exceeds_target":
             check(not event["target_met"] and event["est_after"] > 2400, "budget: impossible target reported met")
-    print("PASS: impossible target and oversized summary preserve task and tool pairing")
+        else:
+            check(agent.messages[3]["content"].startswith("[tool result elided"), "budget: older result not elided")
+    print("PASS: impossible target and oversized summary keep the task, history and the unread result")
 
 
 def scenario_compaction_cooldown():
@@ -581,17 +624,94 @@ def scenario_summary_rejects_tool_call():
     for i, reply in enumerate([(dsml, [], {"_finish_reason": "stop"}),
                                ("Some progress", call, {"_finish_reason": "stop"}),
                                ("Some progress", [], {"_finish_reason": "tool_calls"})], 2):
+        append_turn(f"{i}a")   # an older turn: the only thing a compaction may summarise
         append_turn(i)
         with patch.object(agent, "_call_llm", return_value=reply) as llm:
             agent._compact()
-            check(llm.call_count == 1, "guard: unexpected retry for a tool invocation")
+            check(llm.call_count == 2, "guard: a tool invocation must be retried once with the other prompt")
         check(agent.messages[1]["content"] == previous, "guard: call replaced the last usable summary")
         check_pairing(agent.messages, "guard fallback")
-        check(agent.messages[-1]["tool_call_id"] == str(i), "guard: lost the latest tool result")
-    check(agent.metrics["summary_fallbacks"] == 3, "guard: rejected replies not counted")
+        check(agent.messages[-1]["tool_call_id"] == str(i) and agent.messages[-1]["content"] == "x" * 10000,
+              "guard: lost the latest tool result")
+    check(agent.metrics["summary_fallbacks"] == 3 and agent.metrics["summary_tool_call_replies"] == 6,
+          "guard: rejected replies not counted")
     records = [json.loads(line) for line in agent.trace_path.read_text().splitlines()]
-    check(sum(r.get("rejection") == "tool_call" for r in records) == 3, "guard: rejection missing from trace")
-    print("PASS: tool-call replies preserve the previous summary and a conversation-only requirement")
+    check(sum(r.get("rejection") == "tool_call" for r in records) == 6, "guard: rejection missing from trace")
+    print("PASS: tool-call replies are retried once and never replace the previous summary")
+
+
+def scenario_summary_prompt_adapts():
+    """Main prompt cut off -> terse retry fits -> from now on the terse prompt goes first:
+    the wasted attempt is paid once per run, not once per compaction."""
+    cfg = agent2.Config(base_url="http://x/v1", api_key="k", model="m", workdir=BASE,
+                        trace_dir=BASE / "prompt_adapts", tools="static", context_window=4000,
+                        compact_at=0.5)
+    agent = Agent(cfg)
+    agent._task_message = "TASK"
+    prompts = []
+    replies = [("- partial", [], {"_finish_reason": "length"}),
+               ("TERSE: facts.", [], {"_finish_reason": "stop"}),
+               ("TERSE again: facts.", [], {"_finish_reason": "stop"})]
+
+    def fake_llm(messages, tools, max_tokens, purpose):
+        prompts.append(messages[0]["content"])
+        content, calls, usage = replies[len(prompts) - 1]
+        return content, calls, {**usage, "prompt_tokens": 1, "completion_tokens": 1}
+
+    def turn(call_id):
+        return [tc(call_id, "bash", {"command": "ls"}),
+                {"role": "tool", "tool_call_id": call_id, "content": "y" * 3000}]
+
+    agent.messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "TASK"}]
+    agent.messages += turn("c1") + turn("c2")
+    with patch.object(agent, "_call_llm", side_effect=fake_llm), contextlib.redirect_stdout(io.StringIO()):
+        agent._compact()
+        agent.messages += turn("c3")
+        agent._compact()
+    check(prompts == [agent2.COMPACT_SYSTEM_PROMPT, agent2.COMPACT_RETRY_SYSTEM_PROMPT,
+                      agent2.COMPACT_RETRY_SYSTEM_PROMPT],
+          "adapts: the prompt that fitted must go first on the next compaction")
+    check(agent.metrics["summarizer_calls"] == 3 and agent.metrics["summary_length_retries"] == 1
+          and agent.metrics["summary_fallbacks"] == 0, "adapts: wrong call accounting")
+    shutil.rmtree(BASE / "prompt_adapts", ignore_errors=True)
+    print("PASS: the summariser prompt adapts to the output budget")
+
+
+def scenario_summary_thinking():
+    """By default the summariser is asked exactly like the main loop. SUMMARY_THINKING=off
+    adds the provider's switch for hidden reasoning (billed as output) to summary requests
+    only; a provider that rejects the argument is asked once more without it, and never
+    again with it."""
+    script = [tc(f"c{i}", "bash", {"command": f"python3 -c \"print('turn-{i}'); print('x' * 3000)\""})
+              for i in range(1, 5)] + [final("done")]
+    common = dict(cli=["--tools", "static", "--compaction", "on", "--context-window", "10000",
+                       "--max-turns", "10"],
+                  usage_fn=lambda index: 9000)
+    env = {"COMPACT_AT": "0.5", "KEEP_RECENT_RATIO": "0.05", "COMPACT_MIN_TURNS": "0"}
+    off = {**env, "SUMMARY_THINKING": "off"}
+
+    _, state, workdir, _ = run_scenario("thinking_default", {}, script, env_extra=env, **common)
+    check(all("thinking" not in r for r in state.seen), "thinking: nothing must be sent by default")
+    _, summary = read_trace(workdir)
+    check(summary["status"] == "finished", "thinking: run not finished")
+
+    _, state, workdir, _ = run_scenario("thinking_off", {}, script, env_extra=off, **common)
+    requests = summarizer_requests(state)
+    check(len(requests) >= 2 and all(r.get("thinking") == {"type": "disabled"} for r in requests),
+          f"thinking: SUMMARY_THINKING=off must disable reasoning on summary calls, got {[r.get('thinking') for r in requests]}")
+    check(all("thinking" not in r for r in state.seen if r.get("tools")),
+          "thinking: the main loop must keep the model's default reasoning")
+
+    _, state, workdir, _ = run_scenario("thinking_rejected", {}, script, env_extra=off,
+                                        reject_thinking=True, **common)
+    requests = summarizer_requests(state)
+    check(len(requests) >= 2 and [r.get("thinking") for r in requests]
+          == [{"type": "disabled"}] + [None] * (len(requests) - 1),
+          f"thinking: expected exactly one probe, got {[r.get('thinking') for r in requests]}")
+    _, summary = read_trace(workdir)
+    check(summary["status"] == "finished" and summary["compaction_calls"] >= 2,
+          "thinking: a rejecting provider broke the run")
+    print("PASS: summary calls are plain by default; SUMMARY_THINKING=off is opt-in and probes once")
 
 
 def scenario_summary_chain():
@@ -650,6 +770,31 @@ def scenario_summary_chain():
     check([m["role"] for m in agent.messages[:2]] == ["system", "user"], "chain: bad roles")
     shutil.rmtree(BASE / "chain_traces", ignore_errors=True)
     print("PASS: summary chains across compactions")
+
+
+def scenario_test_command_matching():
+    """A model rarely spells the configured command byte for byte (`cd … && python -m
+    pytest -q 2>&1 | tail -5` was every test run in the published inventory trace)."""
+    tracker = VerificationTracker(BASE, FULL_SUITE)
+    recognised = [FULL_SUITE, f"{sys.executable} -m pytest -q", "python -m pytest -q", "python3 -m pytest -q",
+                  f"cd {shlex.quote(str(BASE))} && python -m pytest -q",
+                  "cd . && python -m pytest -q 2>&1 | tail -5",
+                  "python -m pytest -q 2>/dev/null | head -n 20"]
+    rejected = ["python -m pytest -q tests/test_calc.py", "python -m pytest -q -k add", "pytest -q",
+                "echo python -m pytest -q", "cd / && python -m pytest -q",
+                "python -m pytest -q && echo done", "python -m pytest -q; pytest -q",
+                "python -m pytest -q | grep passed", "python -m coverage run -m pytest -q"]
+    with patch.dict(os.environ, {"PATH": str(Path(sys.executable).parent)}):
+        for command in recognised:
+            check(tracker.is_test_command("bash", {"command": command}),
+                  f"test command not recognised: {command}")
+        for command in rejected:
+            check(not tracker.is_test_command("bash", {"command": command}),
+                  f"must not count as the full suite: {command}")
+    check(not tracker.is_test_command("bash", {"command": FULL_SUITE, "cwd": "."})
+          and not tracker.is_test_command("read_file", {"path": FULL_SUITE}),
+          "only a bash command can be the test command")
+    print("PASS: the test command is recognised however the model spells it")
 
 
 # A minimal real project for verification tests: one test, one source file.
@@ -845,6 +990,9 @@ def main():
         scenario_summary_retry_succeeds()
         scenario_summary_fallback_on_double_length()
         scenario_summary_empty_no_retry()
+        scenario_summary_prompt_adapts()
+        scenario_summary_thinking()
+        scenario_test_command_matching()
         scenario_verification_stale_edit()
         scenario_verification_trusted_finish()
         scenario_verification_limit()

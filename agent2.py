@@ -17,6 +17,8 @@ import hashlib
 import json
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -51,6 +53,7 @@ SUMMARY_CALL_MARKUP = re.compile(
 
 COMPACT_SYSTEM_PROMPT = """\
 You are compacting a coding-agent session so it can continue with less context.
+You have no tools here: answer with plain text only, never a tool invocation.
 If the conversation already contains an earlier summary (under "[Context summary
 of earlier work]"), MERGE it with what happened since into ONE handover: keep
 what is still relevant, add the new, drop only what is clearly obsolete.
@@ -69,17 +72,44 @@ Two sections, in this order.
    what it covers`. Never invent; if a result was elided and you never saw it, say so.
 
 2. **Progress** — one line per file touched: `path — what was done there`;
-   the last command run and its outcome; the next concrete step.
+   the last command run and its outcome.
 
-No preamble, no restating the task, no copying config files. Dense bullet points."""
+End with one line `NEXT: <the next concrete step>`. The harness quotes that line
+verbatim above the task, so put nothing else on it.
+
+No preamble, no restating the task, no copying config files, at most 50 lines.
+Dense bullet points."""
 
 COMPACT_RETRY_SYSTEM_PROMPT = """\
 You are compacting a coding-agent session so it can continue with less context.
 Your previous summary was cut off by the output limit. Write it again, HARD CAP
-250 words. Only: (1) critical facts that cannot be recovered from files — exact
+250 words, plain text only, never a tool invocation. Only: (1) critical facts that cannot be recovered from files — exact
 values, formats, boundaries, rejected options + why, errors + fixes, user
 constraints — as terse bullets; file paths for everything else; (2) one line per
-touched file and the next step. No preamble, no task restatement, no prose."""
+touched file. Last line: `NEXT: <the next concrete step>`. No preamble, no task
+restatement, no prose."""
+
+SUMMARY_PROMPTS = ((COMPACT_SYSTEM_PROMPT, "main"), (COMPACT_RETRY_SYSTEM_PROMPT, "terse"))
+
+# How OpenAI-compatible servers say "I do not know this request argument".
+UNKNOWN_ARGUMENT = re.compile(
+    r"thinking|unrecogni[sz]ed|unknown|unexpected|not supported|unsupported|extra|additional properties",
+    re.IGNORECASE,
+)
+# ...and how they say the request did not fit (never mistaken for the former).
+OVERFLOW_MESSAGE = re.compile(r"context|too long|maximum tokens", re.IGNORECASE)
+
+# The only line of a summary the harness may quote as "the next step".
+NEXT_STEP_LINE = re.compile(
+    r"^\s*(?:[-*]\s*)?(?:\*\*)?next(?:\s+step|\s+action)?\b[^\n]*?[:—–-]\s*(.+?)\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def next_step_hint(summary: str) -> str:
+    """The summariser's own `NEXT:` line, if it wrote one; anything else would be a guess."""
+    lines = NEXT_STEP_LINE.findall(summary)
+    return lines[-1].strip().strip("*`") if lines else ""
 
 
 # --------------------------------------------------------------------------- config
@@ -104,6 +134,7 @@ class Config:
     tools: str = "dynamic"
     compaction: str = "on"
     max_tool_output: int = 20000
+    summary_thinking: str = "on"
 
     @classmethod
     def from_args(cls, args: argparse.Namespace) -> "Config":
@@ -128,6 +159,7 @@ class Config:
             tools=(args.tools or os.getenv("AGENT_TOOLS", "dynamic")).lower(),
             compaction=(args.compaction or os.getenv("AGENT_COMPACTION", "on")).lower(),
             max_tool_output=int(os.getenv("MAX_TOOL_OUTPUT", "20000")),
+            summary_thinking=(os.getenv("SUMMARY_THINKING", "on")).lower(),
         )
 
     def validate(self) -> None:
@@ -139,6 +171,8 @@ class Config:
             sys.exit(f"Invalid tools mode: {self.tools!r} (expected static|dynamic)")
         if self.compaction not in ("on", "off"):
             sys.exit(f"Invalid compaction mode: {self.compaction!r} (expected on|off)")
+        if self.summary_thinking not in ("on", "off"):
+            sys.exit(f"Invalid SUMMARY_THINKING: {self.summary_thinking!r} (expected on|off)")
         if not self.workdir.is_dir():
             sys.exit(f"Workdir does not exist: {self.workdir}")
 
@@ -262,9 +296,57 @@ class VerificationTracker:
     # --- command detection -------------------------------------------------
 
     def is_test_command(self, tool: str, arguments: dict[str, Any]) -> bool:
-        return bool(self.test_command and tool == "bash" and set(arguments) == {"command"}
-                    and isinstance(arguments["command"], str)
-                    and arguments["command"].strip() == self.test_command)
+        """The configured command, spellt the way a model normally spells it: any name or
+        path that resolves to the configured interpreter, a leading `cd <workdir> &&`,
+        and output trimming such as `2>&1 | tail -5`. Anything that would change what is
+        tested — extra pytest arguments, other commands in the chain — does not count."""
+        if not self.test_command or tool != "bash" or set(arguments) != {"command"}:
+            return False
+        command = arguments["command"]
+        if not isinstance(command, str):
+            return False
+        canonical = shlex.split(self.test_command)
+        return self._test_invocation(command, canonical) == canonical
+
+    def _test_invocation(self, command: str, canonical: list[str]) -> list[str] | None:
+        """The command reduced to `[configured interpreter, *its arguments]`, or None."""
+        try:
+            tokens = shlex.split(command, posix=True)
+        except ValueError:
+            return None
+        while len(tokens) >= 3 and tokens[0] == "cd" and tokens[2] in ("&&", ";"):
+            directory = Path(tokens[1]).expanduser()
+            if (directory if directory.is_absolute() else self.workdir / directory).resolve() != self.workdir:
+                return None
+            tokens = tokens[3:]
+        tokens = [token for token in tokens if token not in ("2>&1", "2>/dev/null", ">/dev/null")]
+        if "|" in tokens:
+            bar = tokens.index("|")
+            tokens, trimmer = tokens[:bar], tokens[bar + 1:]
+            if not self._is_trimmer(trimmer):
+                return None
+        if not tokens or any(token in ("&&", ";", "|", "||") for token in tokens):
+            return None
+        if not self._same_interpreter(tokens[0], canonical[0]):
+            return None
+        return [canonical[0], *tokens[1:]]
+
+    @staticmethod
+    def _is_trimmer(tokens: list[str]) -> bool:
+        """`| tail -5`, `| head -n 20`, `| tail`: they only shorten what is shown."""
+        if not tokens or tokens[0] not in ("tail", "head"):
+            return False
+        rest = tokens[2:] if len(tokens) >= 2 and tokens[1] == "-n" else tokens[1:]
+        return not rest or (len(rest) == 1 and re.fullmatch(r"-?\d+", rest[0]))
+
+    @staticmethod
+    def _same_interpreter(token: str, configured: str) -> bool:
+        """`python`, `python3` or another path: all the same program as the configured one."""
+        def real(name: str) -> Path | None:
+            found = shutil.which(name)
+            return Path(found).resolve() if found else None
+        wanted = real(configured)
+        return bool(wanted and real(token) == wanted)
 
     # --- tree hash -----------------------------------------------------------
 
@@ -357,6 +439,8 @@ class Agent:
         self.finished = False
         self.last_compaction_turn = 0
         self._truncation_prompts = 0
+        self._summary_prompt = 0   # index into SUMMARY_PROMPTS: the one that last fitted
+        self._summary_thinking_off = cfg.summary_thinking == "off"
         self._task_message = ""
         self.verify = VerificationTracker(cfg.workdir, (os.getenv("TEST_COMMAND") or "").strip() or None)
         self._final_test_runs = 0
@@ -364,9 +448,11 @@ class Agent:
             "turns": 0, "llm_calls": 0, "tool_calls": 0,
             "prompt_tokens": 0, "completion_tokens": 0, "cached_tokens": 0,
             "compaction_calls": 0, "compaction_prompt_tokens": 0,
-            "compaction_completion_tokens": 0, "unloaded_tool_calls": 0,
+            "compaction_completion_tokens": 0, "compaction_reasoning_tokens": 0,
+            "reasoning_tokens": 0, "unloaded_tool_calls": 0,
             "truncated_replies": 0,
             "summarizer_calls": 0, "summary_length_retries": 0, "summary_fallbacks": 0,
+            "summary_tool_call_replies": 0,
             "final_test_reruns": 0, "stale_finishes_avoided": 0,
             "estimated_context_max": 0,
         }
@@ -679,7 +765,8 @@ Tool catalog:
             if self.verify.is_test_command(name, arguments):
                 outcome = self.run_tests(self.metrics["turns"])
                 self._trace({"event": "test_run", **outcome})
-                result = self._last_test_output
+                # Keep both ends: the failures are at the top, pytest's counts at the bottom.
+                result = clip_text(self._last_test_output, self.cfg.max_tool_output)
             else:
                 result = self.registry[name].fn(**arguments)
         except TypeError as exc:
@@ -701,6 +788,15 @@ Tool catalog:
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
+        # SUMMARY_THINKING=off asks the provider to skip the model's hidden reasoning for
+        # summaries (DeepSeek bills it as output: ~600 of ~1000 completion tokens per call).
+        # It is opt-in: on deepseek-flash the A/B favoured the default (20.5 vs 19.5 of 23
+        # SPEC facts kept, SPEC re-read once vs twice, 48k vs 62k tokens per run) — without
+        # deliberation the model answered with tool invocations or ran away copying the spec.
+        # A provider that does not know the argument rejects it once and is not asked again.
+        probing_thinking = purpose == "compaction" and self._summary_thinking_off
+        if probing_thinking:
+            payload["thinking"] = {"type": "disabled"}
         headers = {"Content-Type": "application/json",
                    "Authorization": f"Bearer {self.cfg.api_key}"}
         url = f"{self.cfg.base_url}/chat/completions"
@@ -714,6 +810,13 @@ Tool catalog:
                     raise LLMError(f"LLM request failed ({self.cfg.base_url}): {exc}") from exc
                 time.sleep(2 ** (attempt - 1))
                 continue
+            if (probing_thinking and response.status_code == 400
+                    and UNKNOWN_ARGUMENT.search(response.text) and not OVERFLOW_MESSAGE.search(response.text)):
+                self._summary_thinking_off = False
+                payload.pop("thinking", None)
+                probing_thinking = False
+                print("ℹ️  Provider does not accept `thinking`; summaries use the model's default reasoning.")
+                continue
             if response.status_code == 429 or 500 <= response.status_code < 600:
                 if attempt == 3:
                     break
@@ -723,8 +826,7 @@ Tool catalog:
         if response is None:
             raise LLMError("LLM request failed: no response")
         latency_ms = int((time.monotonic() - started) * 1000)
-        if response.status_code == 400 and re.search(r"context|too long|maximum tokens",
-                                                     response.text, re.I):
+        if response.status_code == 400 and OVERFLOW_MESSAGE.search(response.text):
             raise ContextOverflow(response.text[:1000])
         if response.status_code >= 400:
             raise LLMError(f"LLM HTTP {response.status_code}: {response.text[:2000]}")
@@ -740,6 +842,8 @@ Tool catalog:
         self._trace({"event": "llm", "purpose": purpose, "turn": self.metrics["turns"],
                      "prompt_tokens": int(usage.get("prompt_tokens") or 0),
                      "completion_tokens": int(usage.get("completion_tokens") or 0),
+                     "reasoning_tokens": int((usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0),
+                     "thinking": "disabled" if "thinking" in payload else "default",
                      "tools_exposed": [t["function"]["name"] for t in (tools or [])],
                      "finish_reason": choice.get("finish_reason"), "latency_ms": latency_ms})
         return content, tool_calls, usage
@@ -749,13 +853,17 @@ Tool catalog:
         prompt_tokens = int(usage.get("prompt_tokens") or 0)
         completion_tokens = int(usage.get("completion_tokens") or 0)
         cached_tokens = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
+        # Reasoning the provider bills but does not return as content (DeepSeek `reasoning_content`).
+        reasoning_tokens = int((usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)
         self.metrics["llm_calls"] += 1
         self.metrics["prompt_tokens"] += prompt_tokens
         self.metrics["completion_tokens"] += completion_tokens
         self.metrics["cached_tokens"] += cached_tokens
+        self.metrics["reasoning_tokens"] += reasoning_tokens
         if purpose == "compaction":
             self.metrics["compaction_prompt_tokens"] += prompt_tokens
             self.metrics["compaction_completion_tokens"] += completion_tokens
+            self.metrics["compaction_reasoning_tokens"] += reasoning_tokens
         else:
             # Providers that omit usage leave the anchor unset so the char heuristic takes over.
             self.last_prompt_tokens = prompt_tokens or None
@@ -788,12 +896,17 @@ Tool catalog:
             return
         print(f"🗜  Context at ~{estimated} tokens (limit {threshold:.0f}) — compacting")
         self._compact()
-        # Cooldown applies even if little was compactable: a single huge turn would
-        # otherwise be re-checked (and re-elided) on every subsequent turn.
-        self.last_compaction_turn = self.metrics["turns"]
+
+    def _last_turn_start(self) -> int:
+        """Index of the assistant message that opens the newest turn."""
+        for index in range(len(self.messages) - 1, 1, -1):
+            if self.messages[index].get("role") == "assistant":
+                return index
+        return len(self.messages)
 
     def _recent_cut(self, available: int) -> int:
-        """Keep a contiguous suffix of whole turns within the remaining request budget."""
+        """Keep a contiguous suffix of whole turns that together fit in `available`. The
+        caller passes at least the size of the newest turn, so that one always survives."""
         cut = len(self.messages)
         used = 0
         preferred = int(self.cfg.context_window * self.cfg.keep_recent_ratio)
@@ -834,7 +947,8 @@ Tool catalog:
     def _compact(self, force: bool = False) -> None:
         schemas = self.active_schemas()
         schema_tokens = estimate_tokens(json.dumps(schemas))
-        target = int(self.cfg.context_window * self.cfg.compact_at * 0.8)
+        window = self.cfg.context_window
+        target = int(window * self.cfg.compact_at * 0.8)
         before_est = self._estimate_context(schemas)
         before_messages = len(self.messages)
         status = self.verify.status_line()
@@ -844,79 +958,107 @@ Tool catalog:
             task = f"{line}\n\n{self._task_message}\n\n{SUMMARY_MARKER}\n{summary}"
             return [self.messages[0], {"role": "user", "content": task}]
 
-        room = target - schema_tokens - estimate_messages(prefix(""))
-        max_summary = min(room, max(1024, min(1500, int(self.cfg.context_window * 0.08))))
-        cut = self._recent_cut(room - max_summary) if room > 0 else len(self.messages)
-        summary = None
-        if room <= 0:
-            reason = "fixed_prefix_exceeds_target"
-        elif cut <= 2:
-            reason = "no_older_turns"
+        last = self._last_turn_start()
+        newest = estimate_messages(self.messages[last:])
+        fixed = schema_tokens + estimate_messages(prefix(""))
+        summary_budget = max(1024, min(1500, int(window * 0.08)))
+        # The newest turn is the model's own request for output it has not read yet, so it
+        # survives compaction whole and the target is met without it or not at all (the
+        # trace says which). Only a provider that has already refused the request (force)
+        # may cost that turn, and only when it cannot fit in the window on its own.
+        keep_last = not (force and fixed + newest > window)
+        if keep_last:
+            cut = self._recent_cut(max(target - fixed - summary_budget, newest))
         else:
+            cut = len(self.messages)
+        summary = None
+        if cut > 2:
             # Include the previous summary and each evicted turn before eliding any results.
-            summary = self._summarize(self.messages[1:cut], max_summary)
-            reason = "summary_unavailable"
+            summary = self._summarize(self.messages[1:cut], summary_budget)
+        accepted = bool(summary) and estimate_tokens(summary) <= 2 * summary_budget
         elided = 0
-        accepted = False
-        if summary:
-            recent = self.messages[cut:]
-            candidate = prefix(summary) + recent
-            if schema_tokens + estimate_messages(candidate) <= target:
-                next_step = next((ln.strip() for ln in reversed(summary.splitlines())
-                                  if ln.strip() and not ln.strip().startswith(("#", "-", "*"))), "")
-                with_hint = prefix(summary, clip_text(next_step, 160)) + recent
-                self.messages = with_hint if schema_tokens + estimate_messages(with_hint) <= target else candidate
-                accepted = True
-                reason = "within_target"
-            else:
-                reason = "summary_exceeds_target"
-        if not accepted:
-            elided = self._elide_tool_results(2, cut if cut > 2 else len(self.messages))
+        if accepted:
+            self.messages = prefix(summary, clip_text(next_step_hint(summary), 160)) + self.messages[cut:]
+        else:
+            # Older turns only: the newest turn's results stay readable.
+            elided = self._elide_tool_results(2, cut)
 
         self._reset_anchor()
         self.metrics["compaction_calls"] += 1
+        # Cooldown applies even if little was compactable, and to forced compactions:
+        # otherwise a request that stays large is compacted again on every turn.
+        self.last_compaction_turn = self.metrics["turns"]
         after_est = self._estimate_context(schemas)
+        if accepted:
+            reason = ("within_target" if after_est <= target else
+                      "fixed_prefix_exceeds_target" if fixed > target else "last_turn_exceeds_target")
+        else:
+            reason = ("fixed_prefix_exceeds_target" if fixed > target else
+                      "no_older_turns" if cut <= 2 else
+                      "summary_unavailable" if summary is None else "summary_exceeds_target")
         print(f"🗜  Compaction: ~{before_est} → ~{after_est} tokens (target {target}, {reason})")
         self._trace({"event": "compaction", "turn": self.metrics["turns"], "forced": force,
                      "strategy": "elide+summary" if accepted else "elide-only", "reason": reason,
                      "target_tokens": target, "target_met": after_est <= target,
+                     "kept_last_turn": keep_last, "summary_budget": summary_budget,
                      "elided_tool_results": elided, "messages_before": before_messages,
                      "messages_after": len(self.messages), "est_before": before_est, "est_after": after_est,
                      "summary_chars": len(summary) if accepted else 0, "summary": summary if accepted else ""})
 
     def _summarize(self, prefix: list[dict[str, Any]], max_tokens: int) -> str | None:
-        """Up to two attempts. A reply that hit max_tokens is NOT a summary (it looks
-        complete but is cut mid-thought), so: length -> retry once with a terse
-        prompt at the same budget; length again or empty -> None (caller falls back
-        to eliding tool results and keeps the history)."""
+        """Up to two attempts; `max_tokens` caps the summary's size in the context, not
+        what the call may produce. Providers bill hidden reasoning as completion tokens
+        (deepseek-flash spent all of 1024 on 0-400 visible characters in 10 of 22
+        attempts of one benchmark), so the call gets ample output room and only the
+        visible text is judged. A reply that hit that room is NOT a summary (it looks
+        complete but is cut mid-thought): length -> one retry with the other prompt,
+        which also goes first from then on. A tool invocation gets the same single
+        retry. Cut again, a second tool invocation or empty -> None (caller falls
+        back to eliding tool results and keeps the history)."""
         limit = max(6000, int(self.cfg.context_window * 3))
         text = clip_text(self._flatten(prefix), limit) or "(nothing to summarize)"
-        for attempt, prompt in enumerate((COMPACT_SYSTEM_PROMPT, COMPACT_RETRY_SYSTEM_PROMPT), 1):
+        output_budget = max(3072, 2 * max_tokens)
+        order = [self._summary_prompt] + [index for index in range(len(SUMMARY_PROMPTS))
+                                          if index != self._summary_prompt]
+        for attempt, index in enumerate(order, 1):
+            prompt, label = SUMMARY_PROMPTS[index]
             self.metrics["summarizer_calls"] += 1
             try:
                 content, tool_calls, usage = self._call_llm(
                     [{"role": "system", "content": prompt}, {"role": "user", "content": text}],
-                    None, max_tokens, "compaction")
+                    None, output_budget, "compaction")
             except (ContextOverflow, LLMError) as exc:
                 print(f"⚠️  Summary attempt {attempt} failed ({str(exc)[:200]})")
                 break
             finish = usage.get("_finish_reason")
             is_call = tool_calls or finish in ("tool_calls", "function_call") or SUMMARY_CALL_MARKUP.search(content or "")
             self._trace({"event": "summary_attempt", "turn": self.metrics["turns"],
-                         "attempt": attempt, "finish_reason": finish,
-                         "content_chars": len(content or ""),
+                         "attempt": attempt, "prompt": label, "finish_reason": finish,
+                         "max_tokens": output_budget, "content_chars": len(content or ""),
+                         "head": clip_text(content or "", 300),
                          **({"rejection": "tool_call"} if is_call else {})})
             if is_call:
-                print("⚠️  Summarizer returned a tool invocation. Keeping the previous context.")
+                self.metrics["summary_tool_call_replies"] += 1
+                if attempt == 1:
+                    # Without deliberation a model often answers by "doing" the next step.
+                    print(f"⚠️  Summary attempt {attempt} is a tool invocation, not a summary"
+                          f" — retrying with the {SUMMARY_PROMPTS[order[1]][1]} prompt")
+                    self._summary_prompt = order[1]
+                    continue
+                print("⚠️  Summary attempt 2 is a tool invocation too. Keeping the previous context.")
                 break
             if finish == "length":
-                print(f"✂️  Summary attempt {attempt} cut off at max_tokens={max_tokens}"
-                      + (" — retrying with a terse prompt" if attempt == 1 else " — falling back to elide"))
+                other = SUMMARY_PROMPTS[order[attempt]][1] if attempt < len(order) else ""
+                print(f"✂️  Summary attempt {attempt} ({label}) cut off at max_tokens={output_budget}"
+                      + (f" — retrying with the {other} prompt" if other else " — falling back to elide"))
+                # A prompt that did not fit goes second from now on, whatever the retry does.
+                self._summary_prompt = order[1]
                 self.metrics["summary_length_retries"] += 1 if attempt == 1 else 0
                 continue
             if not content:
                 print(f"⚠️  Summary attempt {attempt} came back empty (finish_reason={finish})")
                 break
+            self._summary_prompt = index
             return content
         self.metrics["summary_fallbacks"] += 1
         return None
@@ -965,13 +1107,16 @@ Tool catalog:
             "prompt_tokens": self.metrics["prompt_tokens"],
             "completion_tokens": self.metrics["completion_tokens"],
             "cached_tokens": self.metrics["cached_tokens"],
+            "reasoning_tokens": self.metrics["reasoning_tokens"],
             "total_tokens": self.metrics["prompt_tokens"] + self.metrics["completion_tokens"],
             "compaction_calls": self.metrics["compaction_calls"],
             "compaction_prompt_tokens": self.metrics["compaction_prompt_tokens"],
             "compaction_completion_tokens": self.metrics["compaction_completion_tokens"],
+            "compaction_reasoning_tokens": self.metrics["compaction_reasoning_tokens"],
             "summarizer_calls": self.metrics["summarizer_calls"],
             "summary_length_retries": self.metrics["summary_length_retries"],
             "summary_fallbacks": self.metrics["summary_fallbacks"],
+            "summary_tool_call_replies": self.metrics["summary_tool_call_replies"],
             "test_runs": self.verify.runs,
             "final_test_reruns": self.metrics["final_test_reruns"],
             "stale_finishes_avoided": self.metrics["stale_finishes_avoided"],
