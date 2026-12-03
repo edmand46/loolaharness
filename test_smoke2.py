@@ -23,6 +23,8 @@ SUMMARY_SYSTEM_MARKER = "compacting a coding-agent session"
 sys.path.insert(0, str(ROOT))
 import agent2  # noqa: E402
 from agent2 import Agent, SUMMARY_MARKER, VerificationTracker  # noqa: E402
+from loolaharness.compaction import flatten  # noqa: E402
+from loolaharness.llm import Reply, Usage  # noqa: E402
 
 CURRENT = {}
 FULL_SUITE = f"{shlex.quote(sys.executable)} -m pytest -q"
@@ -369,8 +371,8 @@ def scenario_request_budget():
                       scripts[0],
                       {"role": "tool", "tool_call_id": "a", "content": "Exit code: 0\n" + files["rules.txt"]},
                       {"role": "tool", "tool_call_id": "b", "content": "Exit code: 0\n" + files["cases.txt"]}]
-    reply = ("RULE=17 and CASE=23.\nNEXT: implement.", [], {"_finish_reason": "stop"})
-    with patch.object(agent, "_call_llm", return_value=reply) as llm:
+    reply = Reply("RULE=17 and CASE=23.\nNEXT: implement.", [], Usage(finish_reason="stop"))
+    with patch.object(agent.llm, "complete", return_value=reply) as llm:
         with contextlib.redirect_stdout(io.StringIO()):
             agent._compact(force=True)
     source = llm.call_args.args[0][-1]["content"]
@@ -400,7 +402,7 @@ def scenario_budget_fallbacks():
         def too_large(prefix, max_tokens):
             calls.append(max_tokens)
             return "summary" * 2000
-        agent._summarize = too_large
+        agent.compactor.summarize = too_large
         agent._compact()
         event = json.loads(agent.trace_path.read_text().splitlines()[-1])
         check(event["reason"] == reason and event["strategy"] == "elide-only", "budget: wrong fallback")
@@ -612,8 +614,8 @@ def scenario_summary_rejects_tool_call():
                                {"role": "tool", "tool_call_id": str(i), "content": "x" * 10000}])
 
     append_turn(1)
-    valid = ("Progress: " + fact, [], {"_finish_reason": "stop"})
-    with patch.object(agent, "_call_llm", return_value=valid) as llm:
+    valid = Reply("Progress: " + fact, [], Usage(finish_reason="stop"))
+    with patch.object(agent.llm, "complete", return_value=valid) as llm:
         agent._compact()
         check(fact in llm.call_args.args[0][-1]["content"], "guard: earlier user constraint was not summarized")
     previous = agent.messages[1]["content"]
@@ -621,19 +623,19 @@ def scenario_summary_rejects_tool_call():
     check(not any(m["content"] == fact for m in agent.messages), "guard: raw clarification should be compacted")
 
     call = tc("invalid", "bash", {"command": "ls"})["tool_calls"]
-    for i, reply in enumerate([(dsml, [], {"_finish_reason": "stop"}),
-                               ("Some progress", call, {"_finish_reason": "stop"}),
-                               ("Some progress", [], {"_finish_reason": "tool_calls"})], 2):
+    for i, reply in enumerate([Reply(dsml, [], Usage(finish_reason="stop")),
+                               Reply("Some progress", call, Usage(finish_reason="stop")),
+                               Reply("Some progress", [], Usage(finish_reason="tool_calls"))], 2):
         append_turn(f"{i}a")   # an older turn: the only thing a compaction may summarise
         append_turn(i)
-        with patch.object(agent, "_call_llm", return_value=reply) as llm:
+        with patch.object(agent.llm, "complete", return_value=reply) as llm:
             agent._compact()
             check(llm.call_count == 2, "guard: a tool invocation must be retried once with the other prompt")
         check(agent.messages[1]["content"] == previous, "guard: call replaced the last usable summary")
         check_pairing(agent.messages, "guard fallback")
         check(agent.messages[-1]["tool_call_id"] == str(i) and agent.messages[-1]["content"] == "x" * 10000,
               "guard: lost the latest tool result")
-    check(agent.metrics["summary_fallbacks"] == 3 and agent.metrics["summary_tool_call_replies"] == 6,
+    check(agent.metrics.summary_fallbacks == 3 and agent.metrics.summary_tool_call_replies == 6,
           "guard: rejected replies not counted")
     records = [json.loads(line) for line in agent.trace_path.read_text().splitlines()]
     check(sum(r.get("rejection") == "tool_call" for r in records) == 6, "guard: rejection missing from trace")
@@ -649,14 +651,13 @@ def scenario_summary_prompt_adapts():
     agent = Agent(cfg)
     agent._task_message = "TASK"
     prompts = []
-    replies = [("- partial", [], {"_finish_reason": "length"}),
-               ("TERSE: facts.", [], {"_finish_reason": "stop"}),
-               ("TERSE again: facts.", [], {"_finish_reason": "stop"})]
+    replies = [Reply("- partial", [], Usage(prompt_tokens=1, completion_tokens=1, finish_reason="length")),
+               Reply("TERSE: facts.", [], Usage(prompt_tokens=1, completion_tokens=1, finish_reason="stop")),
+               Reply("TERSE again: facts.", [], Usage(prompt_tokens=1, completion_tokens=1, finish_reason="stop"))]
 
     def fake_llm(messages, tools, max_tokens, purpose):
         prompts.append(messages[0]["content"])
-        content, calls, usage = replies[len(prompts) - 1]
-        return content, calls, {**usage, "prompt_tokens": 1, "completion_tokens": 1}
+        return replies[len(prompts) - 1]
 
     def turn(call_id):
         return [tc(call_id, "bash", {"command": "ls"}),
@@ -664,15 +665,15 @@ def scenario_summary_prompt_adapts():
 
     agent.messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "TASK"}]
     agent.messages += turn("c1") + turn("c2")
-    with patch.object(agent, "_call_llm", side_effect=fake_llm), contextlib.redirect_stdout(io.StringIO()):
+    with patch.object(agent.llm, "complete", side_effect=fake_llm), contextlib.redirect_stdout(io.StringIO()):
         agent._compact()
         agent.messages += turn("c3")
         agent._compact()
     check(prompts == [agent2.COMPACT_SYSTEM_PROMPT, agent2.COMPACT_RETRY_SYSTEM_PROMPT,
                       agent2.COMPACT_RETRY_SYSTEM_PROMPT],
           "adapts: the prompt that fitted must go first on the next compaction")
-    check(agent.metrics["summarizer_calls"] == 3 and agent.metrics["summary_length_retries"] == 1
-          and agent.metrics["summary_fallbacks"] == 0, "adapts: wrong call accounting")
+    check(agent.metrics.summarizer_calls == 3 and agent.metrics.summary_length_retries == 1
+          and agent.metrics.summary_fallbacks == 0, "adapts: wrong call accounting")
     shutil.rmtree(BASE / "prompt_adapts", ignore_errors=True)
     print("PASS: the summariser prompt adapts to the output budget")
 
@@ -721,7 +722,7 @@ def scenario_summary_chain():
     summary_seen = {"texts": []}
 
     def fake_summarize(prefix, max_tokens):
-        text = Agent._flatten(prefix)
+        text = flatten(prefix)
         summary_seen["texts"].append(text)
         return f"SUMMARY#{len(summary_seen['texts'])}\nnext: write tests"
 
@@ -730,7 +731,7 @@ def scenario_summary_chain():
                         compact_at=0.5, keep_recent_ratio=0.02, compact_min_turns=0)
     agent = Agent(cfg)
     agent._task_message = "TASK: implement X"
-    agent._summarize = fake_summarize
+    agent.compactor.summarize = fake_summarize
 
     def turn(call_id, content):
         return [{"role": "assistant", "content": None,
@@ -740,7 +741,7 @@ def scenario_summary_chain():
 
     agent.messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "TASK: implement X"}]
     agent.messages += turn("c1", "FACT_A " + "a" * 1500) + turn("c2", "FACT_B " + "b" * 1500)
-    agent.metrics["turns"] = 3
+    agent.metrics.turns = 3
     with contextlib.redirect_stdout(io.StringIO()):
         agent._compact()
     check(len(summary_seen["texts"]) == 1, "chain: first compaction did not summarize")
@@ -754,7 +755,7 @@ def scenario_summary_chain():
           "chain: expected order status < task < summary")
 
     agent.messages += turn("c3", "DECISION_C " + "c" * 1500) + turn("c4", "FACT_D " + "d" * 1500)
-    agent.metrics["turns"] = 6
+    agent.metrics.turns = 6
     with contextlib.redirect_stdout(io.StringIO()):
         agent._compact()
     check(len(summary_seen["texts"]) == 2, "chain: second compaction did not summarize")

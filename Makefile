@@ -1,5 +1,7 @@
 PY := .venv/bin/python
 UV := uv
+LINT := $(PY) -m ruff check loolaharness agent2.py test_contract.py test_units.py
+PYTEST := $(PY) -m pytest test_contract.py test_units.py -q
 FIXTURE ?= sample
 BENCH_TASK ?=
 MODES ?=
@@ -11,9 +13,13 @@ setup:
 	$(UV) venv --python 3.13
 	$(UV) pip install -r requirements.txt -r requirements-dev.txt
 
+# PYTEST: test_contract.py replays every test_smoke2 scenario and holds its traces and
+# console output against test_contract_golden.json; test_units.py covers the pure functions.
 test:
 	$(PY) test_smoke.py
 	$(PY) test_smoke2.py
+	$(PYTEST)
+	$(LINT)
 
 # Tool-loading benchmark: baseline vs static vs dynamic on the small fixture.
 benchmarks:
