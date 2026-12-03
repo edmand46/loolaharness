@@ -3,6 +3,7 @@ UV := uv
 FIXTURE ?= sample
 BENCH_TASK ?=
 MODES ?=
+REPEATS ?=
 
 .PHONY: setup test benchmarks benchmark-longrange clean
 
@@ -16,11 +17,11 @@ test:
 
 # Tool-loading benchmark: baseline vs static vs dynamic on the small fixture.
 benchmarks:
-	$(PY) benchmarks/run.py --fixture $(FIXTURE) $(if $(MODES),--modes $(MODES),) $(if $(BENCH_TASK),--task "$(BENCH_TASK)",)
+	$(PY) benchmarks/run.py --fixture $(FIXTURE) $(if $(MODES),--modes $(MODES),) $(if $(BENCH_TASK),--task "$(BENCH_TASK)",) $(if $(REPEATS),--repeat $(REPEATS),)
 
 # Context-retention benchmark: compaction every few turns vs an oracle run without compaction.
 benchmark-longrange:
-	$(PY) benchmarks/run.py --fixture longrange $(if $(MODES),--modes $(MODES),)
+	$(PY) benchmarks/run.py --fixture longrange $(if $(MODES),--modes $(MODES),) $(if $(REPEATS),--repeat $(REPEATS),)
 
 clean:
 	rm -rf benchmarks/runs traces .smoke2

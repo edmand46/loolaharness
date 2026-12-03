@@ -6,6 +6,9 @@ modes that make sense for them. Each mode gets a fresh copy of the fixture, runs
 the real agent, then benchmarks/grade.py scores the result. Produces:
   benchmarks/runs/<utc>-<pid>/<mode>/{project,traces,console.log,grade.json}
   benchmarks/runs/<utc>-<pid>/results.json
+
+With --repeat N every mode runs N times on fresh copies, in directories `<mode>-<k>`,
+and results.json carries a per-mode overview (medians and ranges) next to the runs.
 """
 from __future__ import annotations
 
@@ -84,9 +87,11 @@ def last_lines(text: str, limit: int = 8) -> str:
 
 
 def run_mode(name: str, fixture: dict, fixture_name: str, run_dir: Path,
-             task: str, timeout: float, max_turns: int) -> dict:
+             task: str, timeout: float, max_turns: int, label: str | None = None) -> dict:
+    """One run of a mode on a fresh copy of the fixture. `label` names the directory:
+    the mode itself, or `compact-3` for the third repeat."""
     config = MODES[name]
-    mode_dir = run_dir / name
+    mode_dir = run_dir / (label or name)
     project = mode_dir / "project"
     mode_dir.mkdir(parents=True)
     shutil.copytree(_seed(fixture_name), project,
@@ -126,11 +131,13 @@ def run_mode(name: str, fixture: dict, fixture_name: str, run_dir: Path,
         fields = {k: summary.get(k) for k in (
             "turns", "tool_calls", "prompt_tokens", "completion_tokens", "total_tokens",
             "compaction_calls", "compaction_prompt_tokens", "compaction_completion_tokens",
+            "reasoning_tokens", "compaction_reasoning_tokens",
             "unloaded_tool_calls", "estimated_context_max", "trace_file")}
     else:
         fields = {k: None for k in (
             "turns", "tool_calls", "prompt_tokens", "completion_tokens", "total_tokens",
             "compaction_calls", "compaction_prompt_tokens", "compaction_completion_tokens",
+            "reasoning_tokens", "compaction_reasoning_tokens",
             "unloaded_tool_calls", "estimated_context_max", "trace_file")}
         if name == "baseline":
             fields["turns"] = len(re.findall(r"🔄 Turn \d+", output))
@@ -161,6 +168,7 @@ def run_mode(name: str, fixture: dict, fixture_name: str, run_dir: Path,
 
     result = {
         "mode": name,
+        "label": label or name,
         "fixture": fixture_name,
         "status": status,
         **fields,
@@ -177,7 +185,7 @@ def run_mode(name: str, fixture: dict, fixture_name: str, run_dir: Path,
         "console_log": str(mode_dir / "console.log"),
         "error": None if status == "finished" else last_lines(output),
     }
-    print(f"  {name}: {status}, score {result['score']}, "
+    print(f"  {label or name}: {status}, score {result['score']}, "
           f"compactions {fields['compaction_calls']}, {elapsed}s")
     for hint in result["lost_spec_hints"]:
         print(f"      LOST: {hint}")
@@ -185,7 +193,7 @@ def run_mode(name: str, fixture: dict, fixture_name: str, run_dir: Path,
 
 
 def format_table(results: list[dict]) -> str:
-    rows = ["| mode | status | turns | tool calls | tokens in/out | compactions | score | time |",
+    rows = ["| run | status | turns | tool calls | tokens in/out | compactions | score | time |",
             "| --- | --- | --- | --- | --- | --- | --- | --- |"]
     for item in results:
         tokens = "—"
@@ -194,9 +202,51 @@ def format_table(results: list[dict]) -> str:
         compactions = "—" if item.get("compaction_calls") is None else item["compaction_calls"]
         turns = "—" if item.get("turns") is None else item["turns"]
         calls = "—" if item.get("tool_calls") is None else item["tool_calls"]
-        rows.append(f"| {item['mode']} | {item['status']} | {turns} | {calls} | {tokens} | "
+        rows.append(f"| {item['label']} | {item['status']} | {turns} | {calls} | {tokens} | "
                     f"{compactions} | {item['score']} | {item['elapsed_s']}s |")
     return "\n".join(rows)
+
+
+def median(values: list) -> float | int | None:
+    ordered = sorted(values)
+    if not ordered:
+        return None
+    middle = len(ordered) // 2
+    return ordered[middle] if len(ordered) % 2 else (ordered[middle - 1] + ordered[middle]) / 2
+
+
+def overview(items: list[dict]) -> dict:
+    """Median and range of a mode's runs. Single runs vary far more than the modes do,
+    so a comparison of one run against one run says more about the model's mood."""
+    def med(key: str):
+        return median([item[key] for item in items if item.get(key) is not None])
+    tokens = [item["total_tokens"] for item in items if item.get("total_tokens") is not None]
+    return {
+        "runs": len(items),
+        "finished": sum(1 for item in items if item["status"] == "finished"),
+        "scores": [str(item["score"]) for item in items],
+        "turns_median": med("turns"),
+        "compactions_median": med("compaction_calls"),
+        "prompt_tokens_median": med("prompt_tokens"),
+        "completion_tokens_median": med("completion_tokens"),
+        "total_tokens_median": med("total_tokens"),
+        "total_tokens_min": min(tokens) if tokens else None,
+        "total_tokens_max": max(tokens) if tokens else None,
+    }
+
+
+def format_overview(results: list[dict], modes: list[str]) -> str:
+    lines = []
+    for name in modes:
+        stats = overview([item for item in results if item["mode"] == name])
+        if stats["total_tokens_median"] is None:
+            continue
+        scores = ", ".join(stats["scores"])
+        lines.append(f"  {name}: {stats['finished']}/{stats['runs']} finished ({scores}) | "
+                     f"turns {stats['turns_median']:g} | compactions {stats['compactions_median']:g} | "
+                     f"tokens {stats['total_tokens_median']:g} "
+                     f"(min {stats['total_tokens_min']}, max {stats['total_tokens_max']})")
+    return "Median per mode:\n" + "\n".join(lines)
 
 
 def main() -> int:
@@ -206,6 +256,8 @@ def main() -> int:
     parser.add_argument("--modes", help="comma-separated subset of the fixture's modes")
     parser.add_argument("--timeout", type=float, help="seconds per mode (fixture default)")
     parser.add_argument("--max-turns", type=int, help="shared turn cap (fixture default)")
+    parser.add_argument("--repeat", type=int, default=1,
+                        help="run every mode N times on fresh copies and report medians (default 1)")
     args = parser.parse_args()
 
     fixture_name = args.fixture
@@ -232,14 +284,22 @@ def main() -> int:
     print(f"Fixture: {fixture_name} | model: {model} | max turns: {max_turns}")
     print(f"Task: {task}")
     results = []
+    repeat = max(1, args.repeat)
     for name in modes:
-        print(f"\n== {name} ==")
-        results.append(run_mode(name, MODES[name], fixture_name, run_dir, task, timeout, max_turns))
+        for index in range(1, repeat + 1):
+            label = name if repeat == 1 else f"{name}-{index}"
+            print(f"\n== {label} ==")
+            results.append(run_mode(name, MODES[name], fixture_name, run_dir, task, timeout,
+                                    max_turns, label))
 
     payload = {"fixture": fixture_name, "task": task, "model": model, "started": stamp,
-               "max_turns": max_turns, "modes": results}
+               "max_turns": max_turns, "repeat": repeat, "modes": results,
+               "overview": {name: overview([item for item in results if item["mode"] == name])
+                            for name in modes}}
     (run_dir / "results.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
     print("\n" + format_table(results))
+    if repeat > 1:
+        print("\n" + format_overview(results, modes))
     print(f"\nresults: {run_dir / 'results.json'}")
     return 0
 
