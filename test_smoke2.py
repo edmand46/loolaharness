@@ -322,6 +322,59 @@ def scenario_compaction():
     print("PASS: context compaction with summary")
 
 
+def scenario_request_budget():
+    # The last turn alone is too large: both parallel bash results must reach the summarizer.
+    scripts = [tc_many([("a", "bash", {"command": "cat rules.txt"}),
+                        ("b", "bash", {"command": "cat cases.txt"})]), final("Done.")]
+    files = {"rules.txt": "A" * 1880 + "RULE=17", "cases.txt": "B" * 7970 + "CASE=23"}
+    _, state, workdir, _ = run_scenario(
+        "request_budget", files, scripts, ["--context-window", "6000"],
+        usage_fn=lambda _: 900, env_extra={"COMPACT_AT": "0.5"},
+        summary_script=[("RULE=17 and CASE=23. Next: implement.", "stop")])
+    requests = summarizer_requests(state)
+    check(len(requests) == 1, "budget: expected one summary attempt")
+    source = requests[0]["messages"][-1]["content"]
+    check(all(x in source for x in ("cat rules.txt", "cat cases.txt", "RULE=17", "CASE=23")),
+          "budget: summarizer lost part of the evicted multi-tool turn")
+    last = state.seen[-1]
+    check_pairing(last["messages"], "after oversized turn")
+    check(len(last["messages"]) == 2 and all(x in last["messages"][1]["content"]
+          for x in ("do the test task", "RULE=17", "CASE=23")), "budget: lost task or summary")
+    estimate = agent2.estimate_messages(last["messages"]) + agent2.estimate_tokens(json.dumps(last["tools"]))
+    records, _ = read_trace(workdir)
+    event, = (r for r in records if r["event"] == "compaction")
+    check(event["target_met"] and estimate == event["est_after"] <= event["target_tokens"] == 2400,
+          "budget: assembled request exceeded target")
+    print("PASS: oversized parallel tool turn fits the whole-request budget after compaction")
+
+
+def scenario_budget_fallbacks():
+    cfg = agent2.Config(base_url="http://x", api_key="k", model="m", workdir=BASE,
+                        trace_dir=BASE / "budget_fallback", context_window=6000, compact_at=0.5)
+    for reason, task in (("fixed_prefix_exceeds_target", "TASK" * 3000),
+                         ("summary_exceeds_target", "TASK")):
+        agent = Agent(cfg)
+        agent._task_message = task
+        agent.messages = [{"role": "system", "content": "system"}, {"role": "user", "content": task},
+                          tc("big", "bash", {"command": "cat file"}),
+                          {"role": "tool", "tool_call_id": "big", "content": "Z" * 12000}]
+        calls = []
+        def too_large(prefix, max_tokens):
+            calls.append(max_tokens)
+            return "summary" * 2000
+        agent._summarize = too_large
+        agent._compact()
+        event = json.loads(agent.trace_path.read_text().splitlines()[-1])
+        check(event["reason"] == reason and event["strategy"] == "elide-only", "budget: wrong fallback")
+        check(len(calls) == int(reason == "summary_exceeds_target"), "budget: unnecessary summary call")
+        check(agent.messages[1]["content"] == task and len(agent.messages) == 4 and
+              agent.messages[-1]["content"].startswith("[tool result elided"), "budget: lost history")
+        check_pairing(agent.messages, "budget fallback")
+        if reason == "fixed_prefix_exceeds_target":
+            check(not event["target_met"] and event["est_after"] > 2400, "budget: impossible target reported met")
+    print("PASS: impossible target and oversized summary preserve task and tool pairing")
+
+
 def scenario_compaction_cooldown():
     """Regression: when the kept turns are themselves near the threshold, compaction
     must not fire on every turn (it used to outspend the task 12x in tokens)."""
@@ -505,7 +558,7 @@ def scenario_summary_chain():
     old one in the task message (history stays bounded)."""
     summary_seen = {"texts": []}
 
-    def fake_summarize(prefix):
+    def fake_summarize(prefix, max_tokens):
         text = Agent._flatten(prefix)
         summary_seen["texts"].append(text)
         return f"SUMMARY#{len(summary_seen['texts'])}\nnext: write tests"
@@ -741,6 +794,8 @@ def main():
         scenario_static_tools()
         scenario_tool_set()
         scenario_compaction()
+        scenario_request_budget()
+        scenario_budget_fallbacks()
         scenario_compaction_cooldown()
         scenario_truncation()
         scenario_summary_chain()

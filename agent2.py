@@ -786,26 +786,21 @@ Tool catalog:
         # otherwise be re-checked (and re-elided) on every subsequent turn.
         self.last_compaction_turn = self.metrics["turns"]
 
-    def _recent_cut(self) -> int:
-        """Index where the summarized prefix ends: keep whole turns from the end while
-        they fit in KEEP_RECENT_RATIO of the window, always keeping at least the last one."""
-        messages = self.messages
-        starts = [index for index, m in enumerate(messages)
-                  if m.get("role") == "assistant" and m.get("tool_calls")]
-        if not starts:
-            return max(2, len(messages) - 2)
-        budget = max(1, int(self.cfg.context_window * self.cfg.keep_recent_ratio))
-        cut = starts[-1]
+    def _recent_cut(self, available: int) -> int:
+        """Keep a contiguous suffix of whole turns within the remaining request budget."""
+        cut = len(self.messages)
         used = 0
-        for position in range(len(starts) - 1, -1, -1):
-            start = starts[position]
-            end = starts[position + 1] if position + 1 < len(starts) else len(messages)
-            size = estimate_messages(messages[start:end])
-            if position != len(starts) - 1 and used + size > budget:
+        preferred = int(self.cfg.context_window * self.cfg.keep_recent_ratio)
+        for start in range(cut - 1, 1, -1):
+            if self.messages[start]["role"] != "assistant":
+                continue
+            size = estimate_messages(self.messages[start:cut])
+            # Prefer the last turn even above the tail ratio, but never above the request budget.
+            if used + size > available or (used and used + size > preferred):
                 break
             used += size
             cut = start
-        return max(2, cut)
+        return cut
 
     def _elide_tool_results(self, start: int, end: int) -> int:
         count = 0
@@ -818,9 +813,11 @@ Tool catalog:
                 continue
             head = content[:300]
             tail = content[-200:] if len(content) > 500 else ""
-            message["content"] = (f"[tool result elided: {len(content)} chars]\n{head}"
-                                  + (f"\n...\n{tail}" if tail else ""))
-            count += 1
+            shortened = (f"[tool result elided: {len(content)} chars]\n{head}"
+                         + (f"\n...\n{tail}" if tail else ""))
+            if len(shortened) < len(content):
+                message["content"] = shortened
+                count += 1
         return count
 
     def _reset_anchor(self) -> None:
@@ -829,80 +826,65 @@ Tool catalog:
         self.last_tools_tokens = estimate_tokens(json.dumps(self.active_schemas()))
 
     def _compact(self, force: bool = False) -> None:
-        if len(self.messages) <= 3:
-            return
+        schemas = self.active_schemas()
+        schema_tokens = estimate_tokens(json.dumps(schemas))
+        target = int(self.cfg.context_window * self.cfg.compact_at * 0.8)
+        before_est = self._estimate_context(schemas)
         before_messages = len(self.messages)
-        before_est = self._estimate_context(self.active_schemas())
-        cut = self._recent_cut()
-        if cut <= 2:
-            # Nothing older than the last turn to summarize. Still elide what we can
-            # (free) and count it, so the cooldown applies instead of retrying every turn.
-            elided = self._elide_tool_results(2, len(self.messages))
-            self._reset_anchor()
-            if elided or force:
-                self.metrics["compaction_calls"] += 1
-                after_est = self._estimate_context(self.active_schemas())
-                print(f"🗜  Nothing to summarize — elided {elided} tool result(s) "
-                      f"(~{before_est} → ~{after_est} tokens)")
-                self._trace({"event": "compaction", "turn": self.metrics["turns"], "strategy": "elide-only", "forced": force,
-                             "elided_tool_results": elided,
-                             "messages_before": before_messages, "messages_after": len(self.messages),
-                             "est_before": before_est, "est_after": after_est, "summary_chars": 0})
-            return
-        # Summarize from the FULL prefix — eliding first would hand the summarizer
-        # already-truncated tool output and it would have nothing left to preserve.
-        # Start at 1, not 2: messages[1] is the task message and it carries the PREVIOUS
-        # summary, which the summarizer must see so facts survive across several
-        # compactions instead of being rewritten from scratch each time.
-        summary = self._summarize(self.messages[1:cut])
-        if summary is None:
-            # Summarizer unavailable: keep the history but elide tool results.
-            elided = self._elide_tool_results(2, cut)
-            self._reset_anchor()
-            self.metrics["compaction_calls"] += 1
-            after_est = self._estimate_context(self.active_schemas())
-            print(f"⚠️  Summary unavailable — kept history with {elided} tool results elided "
-                  f"(~{before_est} → ~{after_est} tokens)")
-            self._trace({"event": "compaction", "turn": self.metrics["turns"], "strategy": "elide-only", "forced": force,
-                         "elided_tool_results": elided,
-                         "messages_before": before_messages, "messages_after": len(self.messages),
-                         "est_before": before_est, "est_after": after_est, "summary_chars": 0})
-            return
-        # The summarized prefix is replaced by the summary whole, so nothing is elided.
-        elided = 0
-        recent = self.messages[cut:]
-        task = self._task_message
-        # The new summary REPLACES the previous one (it was written with the previous
-        # summary in view), so the task message stays bounded across many compactions.
-        # A mechanical status line goes on top so the model sees test state without
-        # reading the summary and can stop early when everything is green and unchanged.
-        if summary:
-            next_step = next((ln.strip() for ln in reversed(summary.splitlines())
-                              if ln.strip() and not ln.strip().startswith(("#", "-", "*"))), "")
-            status = self.verify.status_line(clip_text(next_step, 160))
-            task_with_summary = f"{status}\n\n{task}\n\n{SUMMARY_MARKER}\n{summary}"
+        status = self.verify.status_line()
+
+        def prefix(summary: str, next_step: str = "") -> list[dict[str, Any]]:
+            line = f"{status} | next: {next_step}" if next_step else status
+            task = f"{line}\n\n{self._task_message}\n\n{SUMMARY_MARKER}\n{summary}"
+            return [self.messages[0], {"role": "user", "content": task}]
+
+        room = target - schema_tokens - estimate_messages(prefix(""))
+        max_summary = min(room, max(1024, min(1500, int(self.cfg.context_window * 0.08))))
+        cut = self._recent_cut(room - max_summary) if room > 0 else len(self.messages)
+        summary = None
+        if room <= 0:
+            reason = "fixed_prefix_exceeds_target"
+        elif cut <= 2:
+            reason = "no_older_turns"
         else:
-            task_with_summary = task
-        self.messages = [self.messages[0], {"role": "user", "content": task_with_summary}] + recent
+            # Include the previous summary and each evicted turn before eliding any results.
+            summary = self._summarize(self.messages[1:cut], max_summary)
+            reason = "summary_unavailable"
+        elided = 0
+        accepted = False
+        if summary:
+            recent = self.messages[cut:]
+            candidate = prefix(summary) + recent
+            if schema_tokens + estimate_messages(candidate) <= target:
+                next_step = next((ln.strip() for ln in reversed(summary.splitlines())
+                                  if ln.strip() and not ln.strip().startswith(("#", "-", "*"))), "")
+                with_hint = prefix(summary, clip_text(next_step, 160)) + recent
+                self.messages = with_hint if schema_tokens + estimate_messages(with_hint) <= target else candidate
+                accepted = True
+                reason = "within_target"
+            else:
+                reason = "summary_exceeds_target"
+        if not accepted:
+            elided = self._elide_tool_results(2, cut if cut > 2 else len(self.messages))
+
         self._reset_anchor()
         self.metrics["compaction_calls"] += 1
-        after_est = self._estimate_context(self.active_schemas())
-        print(f"🗜  Compacted {before_messages} → {len(self.messages)} messages, "
-              f"~{before_est} → ~{after_est} tokens")
-        self._trace({"event": "compaction", "turn": self.metrics["turns"], "strategy": "elide+summary", "forced": force,
-                     "elided_tool_results": elided,
-                     "messages_before": before_messages, "messages_after": len(self.messages),
-                     "est_before": before_est, "est_after": after_est,
-                     "summary_chars": len(summary), "summary": summary})
+        after_est = self._estimate_context(schemas)
+        print(f"🗜  Compaction: ~{before_est} → ~{after_est} tokens (target {target}, {reason})")
+        self._trace({"event": "compaction", "turn": self.metrics["turns"], "forced": force,
+                     "strategy": "elide+summary" if accepted else "elide-only", "reason": reason,
+                     "target_tokens": target, "target_met": after_est <= target,
+                     "elided_tool_results": elided, "messages_before": before_messages,
+                     "messages_after": len(self.messages), "est_before": before_est, "est_after": after_est,
+                     "summary_chars": len(summary) if accepted else 0, "summary": summary if accepted else ""})
 
-    def _summarize(self, prefix: list[dict[str, Any]]) -> str | None:
+    def _summarize(self, prefix: list[dict[str, Any]], max_tokens: int) -> str | None:
         """Up to two attempts. A reply that hit max_tokens is NOT a summary (it looks
         complete but is cut mid-thought), so: length -> retry once with a terse
         prompt at the same budget; length again or empty -> None (caller falls back
         to eliding tool results and keeps the history)."""
         limit = max(6000, int(self.cfg.context_window * 3))
         text = clip_text(self._flatten(prefix), limit) or "(nothing to summarize)"
-        max_tokens = int(min(1500, max(1024, self.cfg.context_window * 0.08)))
         for attempt, prompt in enumerate((COMPACT_SYSTEM_PROMPT, COMPACT_RETRY_SYSTEM_PROMPT), 1):
             self.metrics["summarizer_calls"] += 1
             try:
