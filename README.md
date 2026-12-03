@@ -1,59 +1,63 @@
 # loolaharness
 
-A Python coding agent that loads tools on demand and compacts long conversations. [agent2.py](agent2.py) implements both features. [agent.py](agent.py) is the original bash-only agent.
+Агент на Python для работы с кодом. Он подгружает инструменты по запросу и сжимает историю длинных задач. Оба механизма реализованы в [agent2.py](agent2.py). В [agent.py](agent.py) сохранена исходная версия агента с единственным инструментом `bash`.
 
-## Run locally
+## Локальный запуск
 
-Requires `uv`, `make` and an OpenAI-compatible endpoint with tool calling. The smoke tests use a local mock server and need no API key.
+Для установки и проверки нужны `uv` и `make`. Тесты запускают локальный сервер, который имитирует ответы модели, поэтому ключ API для них не нужен.
 
 ```bash
 make setup
 make test
 ```
 
-For a live run, copy [.env.example](.env.example) to `.env` and set `LLM_BASE_URL`, `LLM_API_KEY` and `LLM_MODEL`. Run against a disposable checkout. The bash tool executes with the current user's permissions.
+Для запуска с реальной моделью нужен OpenAI-совместимый API с поддержкой вызова инструментов. Скопируйте [.env.example](.env.example) в `.env` и задайте `LLM_BASE_URL`, `LLM_API_KEY` и `LLM_MODEL`. Команды `bash` выполняются с правами текущего пользователя, поэтому запускайте агента на отдельной рабочей копии проекта.
 
 ```bash
 .venv/bin/python agent2.py "Fix the failing tests" --workdir /path/to/checkout
 ```
 
-If the project has a full-suite command, set `TEST_COMMAND` to it. The harness records its exit status and checks whether the project files have changed since that run. A passing subset cannot mark the full suite as verified.
+Если в проекте есть команда для запуска всех тестов, укажите её в `TEST_COMMAND`. Харнесс записывает код завершения и сверяет состояние файлов с тем, на котором запускались тесты. Чтобы подтвердить результат, весь набор тестов должен пройти на текущей версии файлов. Успешного запуска одного теста для этого недостаточно.
 
-## How it works
+## Как это работает
 
-**Dynamic loading.** The first request exposes two tools, `bash` and `load_tools`. The system prompt lists the other tools by name and short description. For example, `load_tools(names=["read_file", "edit_file"])` exposes both schemas on the next turn. They stay available for the rest of the run. Each `skills/*/SKILL.md` gets its own tool, which returns the skill text when called.
+**Динамическая загрузка.** В первом запросе модели доступны два инструмента — `bash` и `load_tools`. Остальные перечислены в системном промпте с названиями и короткими описаниями. Например, после `load_tools(names=["read_file", "edit_file"])` схемы обоих инструментов появятся в следующем запросе и останутся доступными до конца работы. Для каждого файла `skills/*/SKILL.md` создаётся отдельный инструмент. При вызове он возвращает текст скилла.
 
-**Context compaction.** By default, compaction starts at 80% of the configured window. It aims to bring the entire next request below 80% of that trigger (2,400 estimated tokens for a 3,000-token trigger). The budget includes system instructions, active schemas, the task, status and summary. Recent turns are kept whole when space permits. An oversized turn goes to the summarizer with all its tool responses. If a summary hits its output limit, the harness retries once with a shorter prompt. If the summary fails, the assembled request is too large, or the task alone exceeds the target, the harness retains the history and shortens tool output. Each compaction records the estimate, target and outcome in the trace.
+**Сжатие контекста.** По умолчанию харнесс начинает сжимать историю, когда оценка размера запроса достигает 80% настроенного окна контекста. Целевой размер следующего запроса — 80% от этого порога. Например, при пороге 3 000 токенов цель составляет 2 400. В бюджет входят системные инструкции, схемы активных инструментов, исходная задача, статус проверки и сводка.
 
-## Benchmark results
+Последние ходы сохраняются целиком, пока помещаются в бюджет. Если ход слишком велик, модель получает его для составления сводки вместе со всеми ответами инструментов. Если сводка оборвалась из-за лимита токенов, харнесс делает ещё одну попытку с более коротким промптом. Если получить сводку не удалось, собранный запрос слишком велик или сама задача превышает бюджет, харнесс сохраняет историю и сокращает вывод инструментов. Для каждого сжатия в трассу записываются оценка размера, целевой бюджет и результат.
 
-One run per row with `deepseek-flash`. The [grader](benchmarks/grade.py) runs the fixture tests independently and checks protected files. Input and output tokens are totals across all model calls, including summarization. The calculator rows predate final verification. The [inventory control and previous compact run](benchmarks/runs/20261203T105457Z-63302/results.json) used the same fixture and model as the [new compact run](benchmarks/runs/20261203T105955Z-63898/results.json). Only the compact mode was rerun after the budgeting change.
+## Результаты бенчмарка
 
-| Task | Mode | Tests passed | Turns | Input tokens | Output tokens | Compactions |
+Каждая строка — один прогон на модели `deepseek-flash`. [Скрипт проверки](benchmarks/grade.py) самостоятельно запускает тесты и проверяет, что защищённые файлы остались без изменений. Входные и выходные токены подсчитаны отдельно по всем вызовам модели, включая составление сводок. Прогоны калькулятора выполнены до добавления финальной проверки. Для задачи складского учёта [контрольный и предыдущий прогоны](benchmarks/runs/20261203T105457Z-63302/results.json) использовали ту же модель и ту же исходную копию проекта, что и [новый прогон со сжатием](benchmarks/runs/20261203T105955Z-63898/results.json). После изменения расчёта бюджета повторно запустили только режим со сжатием.
+
+| Задача | Режим | Тесты пройдены | Ходы | Входные токены | Выходные токены | Сжатия |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Fix a calculator | Static tools, compaction off | 8/8 | 7 | 21,280 | 1,637 | 0 |
-| Fix a calculator | Dynamic tools, compaction on | 8/8 | 7 | 14,412 | 1,301 | 0 |
-| Implement inventory from [SPEC.md](benchmarks/longrange_project/SPEC.md) | Dynamic tools, compaction off | 31/31 | 8 | 42,383 | 4,154 | 0 |
-| Same inventory task | Dynamic tools, compaction on | 31/31 | 19 | 110,457 | 17,210 | 5 |
+| Исправить калькулятор | Все инструменты сразу, сжатие выключено | 8/8 | 7 | 21 280 | 1 637 | 0 |
+| Исправить калькулятор | Загрузка по запросу, сжатие включено | 8/8 | 7 | 14 412 | 1 301 | 0 |
+| Реализовать складской учёт по [SPEC.md](benchmarks/longrange_project/SPEC.md) | Загрузка по запросу, сжатие выключено | 31/31 | 8 | 42 383 | 4 154 | 0 |
+| Та же задача складского учёта | Загрузка по запросу, сжатие включено | 31/31 | 19 | 110 457 | 17 210 | 5 |
 
-On the calculator task, the first request went from 9 schemas and 1,330 input tokens to 2 schemas and 770. The dynamic run used `bash` for all six tool calls. It never needed to load another tool.
+На задаче с калькулятором первый запрос со всеми инструментами содержал 9 схем и занял 1 330 входных токенов. При загрузке по запросу хватило 2 схем и 770 токенов. Все шесть вызовов пришлись на `bash`, другие инструменты агенту не понадобились.
 
-The inventory run used 127,667 total tokens (174.3% more than the saved control’s 46,537). The previous compact run used 31,473. At a 3,000-token trigger, 5 of 5 compactions met the 2,400-token target by the harness estimate. The harness accepted 4 model summaries. Provider usage was within the target on four of the five following requests. On turn 6 the provider counted 4,275 input tokens against a local estimate of 1,439. The harness reported `verified_at_finish=true`; the independent grade was 31/31. A single run does not establish a typical token cost.
+На задаче складского учёта новый прогон со сжатием израсходовал **127 667 токенов** — на 174,3% больше, чем контрольный прогон без сжатия (46 537). Предыдущий прогон со сжатием израсходовал 31 473 токена. Харнесс подтвердил результат (`verified_at_finish=true`), а независимая проверка дала 31/31. По одному прогону нельзя судить о типичном расходе токенов.
 
-To repeat both comparisons with your endpoint, run the following from the repository root.
+При пороге 3 000 токенов все пять сжатий уложились в целевые 2 400 по оценке харнесса. В четырёх случаях харнесс принял сводку модели. По данным провайдера в бюджет уложились четыре из пяти запросов, отправленных сразу после сжатия. На шестом ходу провайдер насчитал 4 275 входных токенов при локальной оценке 1 439.
+
+Чтобы повторить оба сравнения со своей моделью, выполните команды из корня репозитория.
 
 ```bash
 make benchmarks MODES=static,dynamic
 make benchmark-longrange
 ```
 
-Each mode gets a fresh fixture. The runner writes scores and token counts to `benchmarks/runs/<run>/results.json` and v2 traces to `benchmarks/runs/<run>/<mode>/traces/`.
+Каждый режим запускается на свежей копии тестового проекта. Оценки и расход токенов сохраняются в `benchmarks/runs/<run>/results.json`, а трассы агента второй версии — в `benchmarks/runs/<run>/<mode>/traces/`.
 
-## Design questions
+## Ответы на вопросы задания
 
-**How do we preserve the prompt cache?** Most turns only append messages. The system prompt stays fixed and active schemas keep their registry order. Loading a tool changes the schema list. Compaction rewrites the first user message. The provider can reuse the identical prefix up to the first changed token. The actual hit count depends on the provider and is recorded in `cached_tokens` when available. A fixed dispatcher schema with tool descriptions returned as tool results would also keep the schema prefix stable across loads.
+**Как сохранить кэш префикса промпта?** На большинстве ходов харнесс только добавляет новые сообщения в конец истории. Системный промпт остаётся прежним, а схемы активных инструментов идут в порядке реестра. Подгрузка инструмента меняет список схем, а сжатие переписывает первое пользовательское сообщение. Провайдер может переиспользовать общую часть префикса до первого изменённого токена. Если API сообщает число токенов, взятых из кэша, харнесс записывает его в `cached_tokens`. Чтобы сохранить неизменным и блок схем при подгрузке, можно использовать один инструмент-диспетчер с фиксированной схемой и возвращать описания доступных инструментов в ответе на его вызов.
 
-**Who handles errors?**
+**Какие ошибки вернуть модели, а какие обработать в харнессе?**
 
-- **The model** can correct invalid arguments, load a missing tool, or adjust a file path or edit that did not match. Failed commands return their exit code and output so the model can choose the next action.
-- **The harness** enforces shell timeouts and reports them to the model. For model API calls it retries connection errors, HTTP 429 and 5xx up to three attempts total. A context overflow triggers one compaction and retry when enabled. An authentication failure on the main request ends the run.
+- **Модель** может исправить аргументы вызова, подгрузить нужный инструмент, уточнить путь к файлу или исправить текст для замены, если совпадение не найдено. Когда команда завершается ошибкой, модель получает код завершения и вывод, чтобы выбрать следующий шаг.
+- **Харнесс** ограничивает время выполнения команд и сообщает модели о тайм-ауте. При ошибке соединения с API модели, HTTP 429 или 5xx допускается до трёх попыток с учётом первой. При переполнении контекста харнесс один раз сжимает историю и повторяет запрос, если сжатие включено. Ошибка аутентификации при основном запросе завершает прогон.
