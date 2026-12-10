@@ -1,0 +1,14 @@
+# Linter settings for `make test`. The frozen v1 agent, the benchmark fixtures and the two
+# smoke scripts keep their style: only the package, the entry point and the new tests
+# are checked, see the `test` target in the Makefile.
+[tool.ruff]
+target-version = "py313"
+line-length = 120
+extend-exclude = ["agent.py", "benchmarks", "test_smoke.py", "test_smoke2.py"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.ruff.lint.per-file-ignores]
+# Prompt text is kept exactly as the model reads it, line breaks included.
+"loolaharness/prompts.py" = ["E501"]
